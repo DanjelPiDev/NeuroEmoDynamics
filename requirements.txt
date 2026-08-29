@@ -1,10 +1,10 @@
-datasets
-
+datasets<4
+peft
 numpy
 plotly
 requests
 safetensors
 scikit_learn
-
+transformers
 torch
 matplotlib

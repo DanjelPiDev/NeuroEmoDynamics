@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(find /d/Users/AJK/git/psychological_profiling/src -type f -name *.py)",
+      "Bash(python -c \"import pennylane; print\\(pennylane.__version__\\)\")",
+      "Bash(python -c \"import sys; print\\(sys.executable\\)\")",
+      "Bash(pip list:*)",
+      "Bash(ls D:/Users/AJK/git/psychological_profiling/checkpoints/*.safetensors)",
+      "Bash(find D:/Users/AJK/git/psychological_profiling -name *.safetensors)",
+      "Read(//d D:/Users/AJK/git/**)",
+      "Bash(python3:*)",
+      "Bash(python -c \":*)",
+      "Bash(python -c \"import json; d=json.load\\(open\\(r''D:\\\\Users\\\\AJK\\\\git\\\\psychological_profiling\\\\src\\\\checkpoints\\\\states\\\\autosave.json'',''r'',encoding=''utf-8''\\)\\); print\\(''Has conversation_history:'', ''conversation_history'' in d\\); print\\(''Length:'', len\\(d.get\\(''conversation_history'',[]\\)\\) if ''conversation_history'' in d else ''N/A''\\); msgs = d.get\\(''conversation_history'',[]\\); [print\\(f''{m[\"\"role\"\"]}: {m[\"\"content\"\"][:80]}''\\) for m in msgs[:6]]\")"
+    ]
+  }
+}
