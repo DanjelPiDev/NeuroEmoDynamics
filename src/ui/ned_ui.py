@@ -32,6 +32,12 @@ from models.llama_client import LlamaClient
 from models.state_projector import build_state_vector
 from safetensors.torch import load_file
 
+try:
+    from bridge import UnrealBridge, EmotionSnapshot, neuro_from_model
+except Exception as _bridge_error:  # optional feature, the UI must work without it
+    UnrealBridge = None
+    _BRIDGE_IMPORT_ERROR = str(_bridge_error)
+
 _UI_DIR = os.path.dirname(os.path.abspath(__file__))
 AUTOSAVE_PATH = os.path.join(_UI_DIR, "..", "checkpoints", "states", "autosave.json")
 LLAMA_LORA_DIR = os.path.join(_UI_DIR, "..", "checkpoints", "llama_lora")
@@ -174,6 +180,7 @@ class MainWindow(QWidget):
         self._chat_worker = None  # keep reference to prevent GC
         self._fact_worker = None
         self._message_count_since_extraction = 0
+        self.unreal_bridge = None
 
         main_layout = QVBoxLayout()
 
@@ -261,6 +268,19 @@ class MainWindow(QWidget):
         self.chat_status_label = QLabel("")
         self.chat_status_label.setFixedWidth(20)
         chat_settings_layout.addWidget(self.chat_status_label)
+
+        self.unreal_cb = QCheckBox("UE5")
+        if UnrealBridge is None:
+            self.unreal_cb.setEnabled(False)
+            self.unreal_cb.setToolTip(f"Unreal bridge unavailable: {_BRIDGE_IMPORT_ERROR}")
+        else:
+            self.unreal_cb.setToolTip(
+                "Send emotions, replies and TTS audio to Unreal Engine (MetaHuman)\n"
+                "OSC -> 127.0.0.1:8000, WebSocket server on 127.0.0.1:8765\n"
+                "Configure via NED_BRIDGE_OSC, NED_BRIDGE_WS, NED_TTS (see src/bridge/README.md)"
+            )
+        self.unreal_cb.toggled.connect(self._on_unreal_toggled)
+        chat_settings_layout.addWidget(self.unreal_cb)
 
         main_layout.addLayout(chat_settings_layout)
 
@@ -355,6 +375,7 @@ class MainWindow(QWidget):
             self.chat_history.append(
                 f'<i style="color: #888;">-- Emotional state reset to: {profile_name} --</i>'
             )
+            self._unreal_publish("profile")
 
     def on_momentum_changed(self, value):
         momentum = value / 100.0
@@ -370,6 +391,7 @@ class MainWindow(QWidget):
             self.chat_history.append(
                 f'<i style="color: #888;">-- Emotional state reset to: {profile} --</i>'
             )
+            self._unreal_publish("reset")
 
     def save_state(self):
         if self.esm is None:
@@ -397,6 +419,7 @@ class MainWindow(QWidget):
             self.chat_history.append(
                 '<i style="color: #888;">-- Emotional state loaded from file --</i>'
             )
+            self._unreal_publish("load")
 
     def clear_message_memory(self):
         if self.esm is None:
@@ -471,6 +494,7 @@ class MainWindow(QWidget):
         )
         self.chat_history.append("")  # spacer
         self._set_input_enabled(True)
+        self._unreal_speak(response)
 
         # Extract facts every 5 exchanges (background, non-blocking)
         self._message_count_since_extraction += 1
@@ -615,6 +639,7 @@ class MainWindow(QWidget):
                     self.chat_history.append(
                         f'<i style="color: #aa4444;">-- Failed to load autosave: {e} --</i>'
                     )
+            self._unreal_publish("model_loaded")
 
             msg = []
             if unexpected:
@@ -701,6 +726,7 @@ class MainWindow(QWidget):
                 )
                 self.esm.update(shift_vector, text=input_text, valence=valence)
                 self.update_mood_display()
+                self._unreal_publish("input")
 
                 # Log emotional response with habituation info
                 mood = self.esm.get_dominant_mood()
@@ -796,8 +822,66 @@ class MainWindow(QWidget):
         except Exception as e:
             QMessageBox.critical(self, "Error", f"An error occurred during processing: {e}")
 
+    # ===== Unreal Engine bridge (optional) =====
+    def _on_unreal_toggled(self, checked):
+        if not checked:
+            self._stop_unreal_bridge()
+            return
+        try:
+            self.unreal_bridge = UnrealBridge()
+            self.unreal_bridge.start()
+        except Exception as e:
+            self.unreal_bridge = None
+            self.unreal_cb.blockSignals(True)
+            self.unreal_cb.setChecked(False)
+            self.unreal_cb.blockSignals(False)
+            self.chat_history.append(
+                f'<i style="color: #aa4444;">-- UE5 bridge failed to start: {e} --</i>'
+            )
+            return
+        cfg = self.unreal_bridge.config
+        self.chat_history.append(
+            f'<i style="color: #888;">-- UE5 bridge on (OSC: {cfg.osc}, '
+            f'WebSocket: {cfg.websocket}, TTS: {cfg.tts_backend}) --</i>'
+        )
+        self._unreal_publish("connect")
+
+    def _stop_unreal_bridge(self):
+        if self.unreal_bridge is not None:
+            try:
+                self.unreal_bridge.stop()
+            except Exception:
+                pass
+            self.unreal_bridge = None
+
+    def _unreal_snapshot(self):
+        neuro = neuro_from_model(self.model, self.esm.profile_state)
+        return EmotionSnapshot.from_esm(self.esm, neuro=neuro)
+
+    def _unreal_publish(self, reason):
+        """Send the current state to Unreal. Bridge errors never reach the UI flow."""
+        if self.unreal_bridge is None or self.esm is None:
+            return
+        try:
+            self.unreal_bridge.publish_state(self._unreal_snapshot(), reason=reason)
+        except Exception as e:
+            self.chat_history.append(
+                f'<i style="color: #aa4444;">  [UE5 bridge: {e}]</i>'
+            )
+
+    def _unreal_speak(self, text):
+        if self.unreal_bridge is None or self.esm is None:
+            return
+        try:
+            self.unreal_bridge.speak(text, self._unreal_snapshot())
+        except Exception as e:
+            self.chat_history.append(
+                f'<i style="color: #aa4444;">  [UE5 bridge: {e}]</i>'
+            )
+
     def closeEvent(self, event):
         """Auto-save emotional state + conversation on window close."""
+        self._stop_unreal_bridge()
         if self.esm is not None:
             try:
                 # Final fact extraction (synchronous, blocking — OK on close)
