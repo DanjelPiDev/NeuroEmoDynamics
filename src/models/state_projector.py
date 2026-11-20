@@ -91,6 +91,23 @@ class StateVectorProjector(nn.Module):
         return self.norm(projected)
 
 
+def _nt_mean(value, batch_size, device):
+    """Reduce a neuromodulator gate to (batch_size, 1).
+
+    The UI runs NED on a batch of identical copies, so gates can arrive as
+    (16, N) while the emotional state has batch size 1; extra rows are averaged.
+    """
+    if not isinstance(value, torch.Tensor):
+        return torch.tensor([[float(value)]], device=device).expand(batch_size, 1)
+    value = value.to(device=device, dtype=torch.float32)
+    if value.dim() == 2:
+        means = value.mean(dim=-1, keepdim=True)
+        if means.shape[0] == batch_size:
+            return means
+        return means.mean(dim=0, keepdim=True).expand(batch_size, 1)
+    return value.mean().view(1, 1).expand(batch_size, 1)
+
+
 def build_state_vector(emotional_state, serotonin, dopamine, norepinephrine,
                        emotion_probs, valence, habituation_factor):
     """Assemble individual SNN outputs into a single state vector.
@@ -114,20 +131,10 @@ def build_state_vector(emotional_state, serotonin, dopamine, norepinephrine,
     B = emotional_state.shape[0]
 
     # Reduce NT vectors to scalar means
-    if isinstance(serotonin, torch.Tensor) and serotonin.dim() > 0:
-        sero_mean = serotonin.mean(dim=-1, keepdim=True) if serotonin.dim() == 2 else serotonin.unsqueeze(0)
-    else:
-        sero_mean = torch.tensor([[serotonin]], device=device).expand(B, 1)
-
-    if isinstance(dopamine, torch.Tensor) and dopamine.dim() > 0:
-        dopa_mean = dopamine.mean(dim=-1, keepdim=True) if dopamine.dim() == 2 else dopamine.unsqueeze(0)
-    else:
-        dopa_mean = torch.tensor([[dopamine]], device=device).expand(B, 1)
-
-    if isinstance(norepinephrine, torch.Tensor) and norepinephrine.dim() > 0:
-        ne_mean = norepinephrine.mean(dim=-1, keepdim=True) if norepinephrine.dim() == 2 else norepinephrine.unsqueeze(0)
-    else:
-        ne_mean = torch.tensor([[norepinephrine]], device=device).expand(B, 1)
+    sero_mean = _nt_mean(serotonin, B, device)
+    dopa_mean = _nt_mean(dopamine, B, device)
+    # NED outputs norepinephrine as a 1 + sigmoid gain; the LoRA is trained on the [0, 1] level.
+    ne_mean = _nt_mean(norepinephrine, B, device) - 1.0
 
     # Emotion probs
     if isinstance(emotion_probs, torch.Tensor):

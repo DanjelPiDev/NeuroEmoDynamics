@@ -58,7 +58,7 @@ def hybrid_loss(logits, targets, neurotransmitters, self_ref_scores,
 
     expected_levels = EXPECTED_NT_LEVELS.to(device)
     neuromod_loss = F.mse_loss(
-        torch.stack([serotonin.mean(1), dopamine.mean(1), norepinephrine.mean(1)], dim=1),
+        torch.stack([serotonin.mean(1), dopamine.mean(1), norepinephrine.mean(1) - 1.0], dim=1),  # NE is a 1 + sigmoid gain
         profile_factor @ expected_levels
     )
 
@@ -325,7 +325,7 @@ def train_model(num_epochs=10, batch_size=16, timesteps=50, lr=1e-3,
 
                 val_losses.append(loss.item())
 
-                probs = F.softmax(logits, dim=1)
+                probs = F.softmax(logits.float(), dim=1)  # bf16 under autocast; numpy needs fp32
                 all_preds.append(probs.cpu())
                 all_targets.append(batch_labels.cpu())
 
