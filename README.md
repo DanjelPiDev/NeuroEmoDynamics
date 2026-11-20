@@ -146,7 +146,7 @@ pip install -r requirements.txt
 
 **Additional requirements:**
 - For Ollama backend: [Ollama](https://ollama.com/) must be installed and running (`ollama serve`).
-- For Llama-LoRA backend: A pre-trained LoRA adapter in `src/checkpoints/llama_lora/` (requires ~24 GB VRAM for training).
+- For Llama-LoRA backend: A pre-trained LoRA adapter in `src/checkpoints/llama_lora/`. Training and inference need a CUDA build of PyTorch (e.g. `pip install torch==2.6.0+cu124 --index-url https://download.pytorch.org/whl/cu124`); the base model is loaded in 4-bit, so ~10 GB VRAM are enough.
 
 ## Usage
 
@@ -163,10 +163,15 @@ Training uses the [dair-ai/emotion](https://huggingface.co/datasets/dair-ai/emot
 
 ```bash
 cd src
-python -m models.train.train_llama_lora
+python -m models.train.train_llama_lora            # 1 epoch
+python -m models.train.train_llama_lora --resume   # continue after Ctrl+C or a crash
 ```
 
 Fine-tunes Llama3-8B-Instruct on [facebook/empathetic_dialogues](https://huggingface.co/datasets/facebook/empathetic_dialogues) with state vector conditioning via a learned projector.
+Uses QLoRA (4-bit NF4 base model), pads each batch only to its longest sample and groups batches by length.
+A resumable checkpoint is written to `checkpoints/llama_lora/last/` every 400 steps and on Ctrl+C. Validation runs
+every 400 steps; training stops early after 3 evaluations without improvement. On an RTX 4080 SUPER a step takes
+0.4-1.4 s (depending on other GPU load), so one epoch (~2,300 steps) takes roughly 15-45 minutes at 9-13 GB VRAM.
 
 ### Running the UI
 
@@ -200,17 +205,6 @@ The ESM tracks how the emotional state changes over conversation. Instead of dis
 Based on the current emotional state, one of two backends generates a response:
 - **Ollama**: Receives a text description of the current mood, neurotransmitter levels, and conversation history.
 - **Llama-LoRA**: Receives the raw state vector as virtual prefix tokens, conditioning the response directly on the numerical emotional state.
-
-## Roadmap
-
-- [x] Improve text-based emotion influence
-- [x] Optimize the LIF neuron feedback mechanisms
-- [x] Interactive PyQt5 UI with real-time emotional state tracking
-- [x] Emotional State Memory with habituation and negativity bias
-- [x] LLM chat integration (Ollama + Llama-LoRA backends)
-- [x] State vector projection for direct LLM conditioning
-- [x] Session persistence (auto-save/restore)
-- [ ] Experiment with reinforcement learning for adaptive emotion modulation
 
 ## References
 

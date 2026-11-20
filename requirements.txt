@@ -8,3 +8,5 @@ scikit_learn
 transformers
 torch
 matplotlib
+websockets>=13
+bitsandbytes>=0.45

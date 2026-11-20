@@ -9,10 +9,14 @@ import os
 import time
 
 import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM
+from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
 from peft import PeftModel
 
 from models.state_projector import StateVectorProjector
+
+# Inference context budget. Training used short pairs (max_seq_len), but chat
+# prompts carry history and facts, and Llama3 handles far longer inputs.
+MAX_PROMPT_TOKENS = 1024
 
 
 class LlamaClient:
@@ -44,11 +48,23 @@ class LlamaClient:
         self.tokenizer = AutoTokenizer.from_pretrained(tok_path)
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
+        # Prompts end with the latest message and the instruction; drop old history instead.
+        self.tokenizer.truncation_side = "left"
 
+        # Adapters trained with QLoRA expect the same 4-bit base; it also fits 16 GB GPUs.
+        quantization_config = None
+        if cfg.get("load_in_4bit"):
+            quantization_config = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type=cfg.get("bnb_4bit_quant_type", "nf4"),
+                bnb_4bit_compute_dtype=self.torch_dtype,
+                bnb_4bit_use_double_quant=True,
+            )
         self.model = AutoModelForCausalLM.from_pretrained(
             cfg["llama_model_id"],
             torch_dtype=self.torch_dtype,
             device_map="auto",
+            quantization_config=quantization_config,
         )
         adapter_path = os.path.join(self.checkpoint_dir, "lora_adapter")
         self.model = PeftModel.from_pretrained(self.model, adapter_path)
@@ -116,7 +132,7 @@ class LlamaClient:
             prompt,
             return_tensors="pt",
             truncation=True,
-            max_length=self.config.get("max_seq_len", 256) - self.config["num_virtual_tokens"],
+            max_length=MAX_PROMPT_TOKENS - self.config["num_virtual_tokens"],
         ).to(self.device)
 
         with torch.no_grad():
