@@ -1,0 +1,12 @@
+{
+  "llama_model_id": "meta-llama/Meta-Llama-3-8B-Instruct",
+  "num_virtual_tokens": 4,
+  "hidden_size": 4096,
+  "state_dim": 267,
+  "lora_r": 16,
+  "lora_alpha": 32,
+  "max_seq_len": 256,
+  "load_in_4bit": true,
+  "bnb_4bit_quant_type": "nf4",
+  "best_val_loss": 2.212816653985838
+}
