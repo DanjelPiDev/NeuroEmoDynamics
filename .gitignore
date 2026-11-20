@@ -4,4 +4,4 @@ venv
 *.html
 *.pyc
 src/dataset
-src/checkpoints/states/*.json
+src/checkpoints/states/**/*.json
