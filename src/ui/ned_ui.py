@@ -7,7 +7,7 @@ from PyQt5.QtWidgets import (
     QFileDialog, QLineEdit, QComboBox, QMessageBox, QTextEdit, QGroupBox,
     QProgressBar, QSlider, QSplitter, QCheckBox
 )
-from PyQt5.QtCore import Qt, QThread, pyqtSignal
+from PyQt5.QtCore import Qt, QThread, QTimer, QSignalBlocker, pyqtSignal
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../")))
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../")))
@@ -22,13 +22,14 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 import numpy as np
 
 from models.neuro_emotional_dynamics import NeuroEmoDynamics
-from models.emotional_state_memory import EmotionalStateMemory, PROFILE_NAMES, PROFILE_IDS
+from config.emotions import EMOTION_NAMES, NUM_EMOTIONS, PROFILE_IDS
+from models.emotional_state_memory import EmotionalStateMemory
 from datasets import load_dataset
 from data.synthetic_data import generate_synthetic_data
 from utils.helper_functions import build_vocab
 from utils.perspective_transform import transform_perspective, detect_second_person
 from models.ollama_client import OllamaClient
-from models.llama_client import LlamaClient
+from models.llama_client import LlamaClient, find_llama_checkpoint_dir
 from models.state_projector import build_state_vector
 from safetensors.torch import load_file
 
@@ -40,7 +41,7 @@ except Exception as _bridge_error:  # optional feature, the UI must work without
 
 _UI_DIR = os.path.dirname(os.path.abspath(__file__))
 AUTOSAVE_PATH = os.path.join(_UI_DIR, "..", "checkpoints", "states", "autosave.json")
-LLAMA_LORA_DIR = os.path.join(_UI_DIR, "..", "checkpoints", "llama_lora")
+CHECKPOINT_ROOT = os.path.join(_UI_DIR, "..", "checkpoints")
 
 
 def tokenize(text):
@@ -66,20 +67,6 @@ timesteps = 10
 input_size = 512
 reward_size = 1024
 max_text_len = 32
-num_of_classes = 6
-
-label_to_emotion = {
-    0: "sadness", 1: "joy", 2: "love",
-    3: "anger", 4: "fear", 5: "surprise"
-}
-
-profile_to_idx = {
-    'depressed': 0,
-    'anxious': 1,
-    'healthy': 2,
-    'impulsive': 3,
-    'resilient': 4
-}
 
 MOOD_COLORS = {
     "depressed": "#8B0000",
@@ -195,12 +182,12 @@ class MainWindow(QWidget):
         top_layout.addWidget(profile_label)
 
         self.profile_combo = QComboBox()
-        self.profile_combo.addItems(list(profile_to_idx.keys()))
+        self.profile_combo.addItems(list(PROFILE_IDS))
         self.profile_combo.currentTextChanged.connect(self.on_profile_changed)
         top_layout.addWidget(self.profile_combo)
 
         # Momentum slider
-        momentum_label = QLabel("Momentum:")
+        momentum_label = QLabel("Profile momentum:")
         top_layout.addWidget(momentum_label)
 
         self.momentum_slider = QSlider(Qt.Horizontal)
@@ -211,7 +198,7 @@ class MainWindow(QWidget):
         self.momentum_slider.valueChanged.connect(self.on_momentum_changed)
         top_layout.addWidget(self.momentum_slider)
 
-        self.momentum_label = QLabel("0.95")
+        self.momentum_label = QLabel("0.85")
         self.momentum_label.setFixedWidth(35)
         top_layout.addWidget(self.momentum_label)
 
@@ -288,19 +275,19 @@ class MainWindow(QWidget):
         mood_group = QGroupBox("Emotional State")
         mood_layout = QVBoxLayout()
 
-        self.dominant_mood_label = QLabel("Dominant Mood: --")
+        self.dominant_mood_label = QLabel("Regulation Profile: --")
         self.dominant_mood_label.setAlignment(Qt.AlignCenter)
         self.dominant_mood_label.setStyleSheet("font-size: 16px; font-weight: bold;")
         mood_layout.addWidget(self.dominant_mood_label)
 
-        self.valence_label = QLabel("Valence Trend: --")
+        self.valence_label = QLabel("Internal valence: --")
         self.valence_label.setAlignment(Qt.AlignCenter)
         mood_layout.addWidget(self.valence_label)
 
         # Profile similarity bars
         self.mood_bars = {}
         bars_layout = QHBoxLayout()
-        for profile_name in profile_to_idx.keys():
+        for profile_name in PROFILE_IDS:
             bar_container = QVBoxLayout()
             bar_label = QLabel(profile_name.capitalize())
             bar_label.setAlignment(Qt.AlignCenter)
@@ -318,8 +305,26 @@ class MainWindow(QWidget):
             bars_layout.addLayout(bar_container)
             self.mood_bars[profile_name] = bar
         mood_layout.addLayout(bars_layout)
+        mood_layout.addWidget(QLabel("Internal emotions (change since the previous turn)"))
+        emotion_layout = QHBoxLayout()
+        self.emotion_bars = {}
+        for emotion in EMOTION_NAMES:
+            column = QVBoxLayout()
+            label = QLabel(emotion.capitalize())
+            label.setAlignment(Qt.AlignCenter)
+            column.addWidget(label)
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setValue(0)
+            column.addWidget(bar)
+            self.emotion_bars[emotion] = bar
+            emotion_layout.addLayout(column)
+        mood_layout.addLayout(emotion_layout)
         mood_group.setLayout(mood_layout)
         main_layout.addWidget(mood_group)
+        self.emotion_timer = QTimer(self)
+        self.emotion_timer.timeout.connect(self.update_emotion_display)
+        self.emotion_timer.start(2000)
 
         # ===== Middle: Splitter with Chat + Plot =====
         splitter = QSplitter(Qt.Horizontal)
@@ -357,7 +362,7 @@ class MainWindow(QWidget):
         main_layout.addLayout(input_layout)
 
         # ===== Result label =====
-        self.result_label = QLabel("Predicted emotions: ")
+        self.result_label = QLabel("Perceived text emotion: --")
         self.result_label.setAlignment(Qt.AlignCenter)
         main_layout.addWidget(self.result_label)
 
@@ -371,6 +376,7 @@ class MainWindow(QWidget):
     def on_profile_changed(self, profile_name):
         if self.esm is not None:
             self.esm.reset(profile_name)
+            self.model.prev_feedback.zero_()
             self.update_mood_display()
             self.chat_history.append(
                 f'<i style="color: #888;">-- Emotional state reset to: {profile_name} --</i>'
@@ -387,6 +393,7 @@ class MainWindow(QWidget):
         if self.esm is not None:
             profile = self.profile_combo.currentText()
             self.esm.reset(profile)
+            self.model.prev_feedback.zero_()
             self.update_mood_display()
             self.chat_history.append(
                 f'<i style="color: #888;">-- Emotional state reset to: {profile} --</i>'
@@ -412,14 +419,25 @@ class MainWindow(QWidget):
             self, "Load Emotional State", "", "JSON files (*.json)"
         )
         if path:
-            conv_history = self.esm.load(path)
-            if conv_history:
-                self.conversation_history = conv_history
+            try:
+                self._restore_session(path)
+            except (OSError, ValueError, TypeError) as exc:
+                QMessageBox.warning(self, "Load State", str(exc))
+                return
             self.update_mood_display()
             self.chat_history.append(
                 '<i style="color: #888;">-- Emotional state loaded from file --</i>'
             )
             self._unreal_publish("load")
+
+    def _restore_session(self, path):
+        history = self.esm.load(path)
+        self.conversation_history = history or []
+        self.model.prev_feedback.zero_()
+        with QSignalBlocker(self.profile_combo), QSignalBlocker(self.momentum_slider):
+            self.profile_combo.setCurrentText(self.esm.initial_profile)
+            self.momentum_slider.setValue(round(self.esm.momentum * 100))
+        self.momentum_label.setText(f"{self.esm.momentum:.2f}")
 
     def clear_message_memory(self):
         if self.esm is None:
@@ -447,7 +465,7 @@ class MainWindow(QWidget):
 
     def _update_chat_status(self):
         if self._use_llama_lora():
-            if os.path.exists(os.path.join(LLAMA_LORA_DIR, "config.json")):
+            if os.path.exists(os.path.join(find_llama_checkpoint_dir(CHECKPOINT_ROOT), "config.json")):
                 self.chat_status_label.setText("\u2705")
                 self.chat_status_label.setToolTip("Llama-LoRA checkpoint found")
             else:
@@ -471,7 +489,7 @@ class MainWindow(QWidget):
         """Lazily initialize the active chat client."""
         if self._use_llama_lora():
             if self.llama_client is None:
-                self.llama_client = LlamaClient(LLAMA_LORA_DIR)
+                self.llama_client = LlamaClient(find_llama_checkpoint_dir(CHECKPOINT_ROOT), device=device)
             self._active_client = self.llama_client
         else:
             if self.ollama_client is None:
@@ -542,20 +560,25 @@ class MainWindow(QWidget):
 
         dominant = self.esm.get_dominant_mood()
         color = MOOD_COLORS.get(dominant, "#ffffff")
-        self.dominant_mood_label.setText(f"Dominant Mood: {dominant.capitalize()}")
+        self.dominant_mood_label.setText(f"Regulation Profile: {self.esm.initial_profile.capitalize()}")
         self.dominant_mood_label.setStyleSheet(
             f"font-size: 16px; font-weight: bold; color: {color};"
         )
 
-        trend = self.esm.get_valence_trend()
-        trend_text = f"Valence Trend (last 10): {trend:+.3f}"
-        if trend > 0.1:
-            trend_text += "  (improving)"
-        elif trend < -0.1:
-            trend_text += "  (declining)"
-        else:
-            trend_text += "  (stable)"
-        self.valence_label.setText(trend_text)
+        self.update_emotion_display()
+
+    def update_emotion_display(self):
+        if self.esm is None:
+            return
+        summary = self.esm.get_emotion_summary()
+        trend = self.esm.get_emotion_trend()
+        for emotion, bar in self.emotion_bars.items():
+            bar.setValue(round(summary[emotion] * 100))
+            bar.setFormat(f"%p% ({trend[emotion] * 100:+.0f} pp)")
+        self.valence_label.setText(
+            f"Internal valence: {self.esm.get_internal_valence():+.3f}  |  "
+            f"Recent text valence: {self.esm.get_valence_trend():+.3f}"
+        )
 
     def load_model_file(self):
         file_path, _ = QFileDialog.getOpenFileName(
@@ -566,7 +589,7 @@ class MainWindow(QWidget):
             return
 
         try:
-            model_instance = NeuroEmoDynamics(vocab, num_classes=num_of_classes, batch_size=batch_size).to(device)
+            model_instance = NeuroEmoDynamics(vocab, num_classes=NUM_EMOTIONS, batch_size=batch_size).to(device)
 
             ckpt = load_file(file_path)
 
@@ -628,9 +651,7 @@ class MainWindow(QWidget):
             # Auto-load saved state if available
             if os.path.isfile(AUTOSAVE_PATH):
                 try:
-                    conv_history = self.esm.load(AUTOSAVE_PATH)
-                    if conv_history:
-                        self.conversation_history = conv_history
+                    self._restore_session(AUTOSAVE_PATH)
                     self.update_mood_display()
                     self.chat_history.append(
                         '<i style="color: #888;">-- Autosave restored --</i>'
@@ -677,16 +698,16 @@ class MainWindow(QWidget):
                     f'<i style="color: #6a9fb5;">  [Internalized: "{transformed_text}"]</i>'
                 )
 
-            # Generate synthetic data based on ESM's current mood (not the fixed dropdown).
-            # This breaks the vicious cycle: as mood slowly improves, sensory context follows.
+            # Generate sensory context from the current regulation profile.
             sensory_profile = self.esm.get_dominant_mood() if self.esm else selected_profile
             sensory_input, reward_signal = generate_synthetic_data(
                 sensory_profile, timesteps, batch_size, input_size, reward_size, device=device
             )
 
-            # Use ESM continuous profile vector instead of fixed profile_id
+            # The internal state from the previous turn conditions this pass.
             profile_vec = self.esm.get_profile_vec(batch_size).to(device) if self.esm else None
-            profile_ids = torch.full((batch_size,), profile_to_idx[selected_profile],
+            emotion_delta = self.esm.get_emotion_delta(batch_size) if self.esm else None
+            profile_ids = torch.full((batch_size,), PROFILE_IDS[selected_profile],
                                      dtype=torch.long, device=device)
 
             # Encode the (possibly transformed) text
@@ -698,27 +719,21 @@ class MainWindow(QWidget):
                 # Get text embedding for habituation matching (same call the model makes internally)
                 text_embedding = self.model.text_encoder(text_input_tensor).mean(dim=0)  # (1024,)
 
-                spikes, voltages, logits, aux_logits, serotonin, dopamine, norepinephrine, self_ref_score = self.model(
-                    sensory_input, reward_signal, text_input_tensor, profile_ids, profile_vec=profile_vec
+                _, voltages, _, aux_logits, serotonin, dopamine, norepinephrine, self_ref_score = self.model(
+                    sensory_input, reward_signal, text_input_tensor, profile_ids, profile_vec=profile_vec,
+                    emotion_delta=emotion_delta,
                 )
 
-            # Emotion prediction
-            predicted_classes = logits.argmax(dim=1).cpu().numpy()
-            predicted_emotions = [label_to_emotion.get(idx, "unknown") for idx in predicted_classes]
-            predicted_emotions = list(set(predicted_emotions))
-
-            # Compute probabilities for display
-            probs = torch.nn.functional.softmax(logits.mean(dim=0), dim=0)
+            probs = torch.softmax(aux_logits.float().mean(dim=0), dim=0)
+            perceived_emotion = EMOTION_NAMES[probs.argmax().item()]
             prob_str = ", ".join(
-                f"{label_to_emotion[i]}: {probs[i].item():.1%}" for i in range(6)
+                f"{emotion}: {prob:.1%}" for emotion, prob in zip(EMOTION_NAMES, probs.tolist())
             )
 
             self.result_label.setStyleSheet("QLabel { color: #cc8427; font-weight: bold; }")
-            self.result_label.setText(f"Predicted: {', '.join(predicted_emotions)}  |  {prob_str}")
+            self.result_label.setText(f"Perceived: {perceived_emotion}  |  {prob_str}")
 
-            # Update Emotional State Memory using aux_logits (text-only emotion).
-            # aux_logits reflect what the text *says*, not how the depressed
-            # neural dynamics filter it — so positive text → positive valence.
+            # Shift the internal state using the text-only emotion evidence.
             if self.esm is not None:
                 shift_vector, valence, self_ref, hab_factor, hab_count = self.esm.compute_emotional_impact(
                     aux_logits, (serotonin, dopamine, norepinephrine), self_ref_score,
@@ -736,10 +751,10 @@ class MainWindow(QWidget):
                     f"x{hab_count} ({hab_factor:+.1f})"
                 )
                 self.chat_history.append(
-                    f'<span style="color: {color};">  Emotion: {", ".join(predicted_emotions)} '
+                    f'<span style="color: {color};">  Perceived: {perceived_emotion} '
                     f'| Valence: {valence:+.3f} | Self-ref: {self_ref:.2f} '
                     f'| Habit: {hab_label} '
-                    f'| Mood: {mood}</span>'
+                    f'| Internal: {self.esm.get_dominant_emotion()}</span>'
                 )
 
             # ===== Ollama Chat Response =====
@@ -756,16 +771,22 @@ class MainWindow(QWidget):
                 self._set_input_enabled(False)
 
                 if self._use_llama_lora():
-                    # Build raw state vector from SNN outputs
+                    # Use one post-update state for the emotion and gate features.
+                    with torch.no_grad():
+                        serotonin, dopamine, norepinephrine = self.model.neuromodulate(
+                            self.esm.get_profile_vec(), self.esm.get_emotion_delta()
+                        )
                     state_vec = build_state_vector(
-                        emotional_state=self.esm.emotional_state,
+                        emotional_state=self.esm.profile_state,
                         serotonin=serotonin,
                         dopamine=dopamine,
                         norepinephrine=norepinephrine,
                         emotion_probs=probs,
                         valence=valence,
                         habituation_factor=hab_factor,
-                    ).squeeze(0)  # (267,)
+                        emotion_state=self.esm.get_emotion_vec(),
+                        emotion_trend=self.esm.emotion_trend,
+                    ).squeeze(0)
 
                     self._chat_worker = ChatWorker(
                         self._active_client, input_text,
@@ -780,9 +801,9 @@ class MainWindow(QWidget):
                     mood_summary = self.esm.get_mood_summary()
                     system_prompt = self.ollama_client.build_system_prompt(
                         mood_summary=mood_summary,
-                        dominant_mood=mood,
+                        dominant_mood=self.esm.initial_profile,
                         valence=valence,
-                        emotion=", ".join(predicted_emotions),
+                        emotion=perceived_emotion,
                         habituation_factor=hab_factor,
                         habituation_count=hab_count,
                         valence_trend=self.esm.get_valence_trend(),
@@ -790,6 +811,8 @@ class MainWindow(QWidget):
                         user_facts=self.esm.user_facts,
                         self_facts=self.esm.self_facts,
                         conversation_history=self.conversation_history,
+                        internal_emotions=self.esm.get_emotion_summary(),
+                        internal_valence=self.esm.get_internal_valence(),
                     )
                     self._chat_worker = ChatWorker(
                         self._active_client, input_text,
@@ -855,7 +878,7 @@ class MainWindow(QWidget):
             self.unreal_bridge = None
 
     def _unreal_snapshot(self):
-        neuro = neuro_from_model(self.model, self.esm.profile_state)
+        neuro = neuro_from_model(self.model, self.esm.profile_state, self.esm.get_emotion_delta())
         return EmotionSnapshot.from_esm(self.esm, neuro=neuro)
 
     def _unreal_publish(self, reason):

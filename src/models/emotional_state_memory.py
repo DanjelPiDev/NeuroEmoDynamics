@@ -17,6 +17,7 @@ from config.emotions import (
     PROFILE_IDS,
     PROFILE_NAMES,
 )
+from models.emotion_dynamics import apply_emotion_event, decay_emotions
 
 STATE_VERSION = 2
 
@@ -135,23 +136,27 @@ class EmotionalStateMemory:
         )
         return factor, effective_count
 
-    def _next_emotion_state(self, probs, self_ref, habituation_factor):
-        """Apply profile-dependent activation and decay to six emotions."""
-        now = time.time()
-        elapsed_seconds = max(0.0, now - self.last_update_timestamp)
-        # One update always represents at least one interaction. Longer gaps
-        # cause additional decay toward the profile baseline.
-        elapsed_steps = max(1.0, min(elapsed_seconds / 60.0, 1440.0))
+    def current_emotions(self, now=None):
+        """Return the current intensities including idle time since the last event."""
+        now = time.time() if now is None else now
+        elapsed_steps = max(0.0, now - self.last_update_timestamp) / 60.0
+        return decay_emotions(
+            self.emotion_state,
+            self._profile_emotion_tensor(PROFILE_EMOTION_BASELINES),
+            self._profile_emotion_tensor(PROFILE_EMOTION_RETENTION),
+            elapsed_steps,
+        )
 
+    def _next_emotion_state(self, probs, self_ref, habituation_factor):
+        """Advance one interaction using the intensities left after idle decay."""
         baseline = self._profile_emotion_tensor(PROFILE_EMOTION_BASELINES)
         retention = self._profile_emotion_tensor(PROFILE_EMOTION_RETENTION)
-        retention = retention.pow(elapsed_steps)
         gains = self._profile_emotion_tensor(PROFILE_EMOTION_GAINS)
 
-        decayed = baseline + retention * (self.emotion_state - baseline)
-        effective_habituation = max(0.0, habituation_factor)
-        event_strength = 0.35 * (1.0 + self_ref) * effective_habituation
-        event = probs.to(self.device) * gains * event_strength
+        decayed = decay_emotions(self.current_emotions(), baseline, retention, steps=1)
+        probs = probs.to(self.device)
+        strength = (1.0 + self_ref) * max(0.0, habituation_factor)
+        state = apply_emotion_event(decayed, probs, gains, strength)
 
         # Repeated positive statements can become mildly annoying. Repeated
         # negative statements are treated as numbed rather than inverted into
@@ -160,12 +165,12 @@ class EmotionalStateMemory:
             valence_weights = torch.tensor(
                 EMOTION_VALENCE, device=self.device, dtype=probs.dtype
             )
-            positive_mass = probs.to(self.device)[valence_weights > 0].sum()
-            event[EMOTION_TO_ID["anger"]] += (
+            positive_mass = probs[valence_weights > 0].sum()
+            state[EMOTION_TO_ID["anger"]] += (
                 abs(habituation_factor) * positive_mass * 0.2 * (1.0 + self_ref)
             )
 
-        return (decayed + event).clamp_(0.0, 1.0)
+        return state.clamp_(0.0, 1.0)
 
     def compute_emotional_impact(
         self,
@@ -180,7 +185,7 @@ class EmotionalStateMemory:
         commits the pending transient emotion state.
         """
         _ = neurotransmitters
-        probs = F.softmax(text_logits.detach().mean(dim=0), dim=0)
+        probs = F.softmax(text_logits.detach().float().mean(dim=0), dim=0)
         self_ref = self_ref_score.detach().mean().item()
         valence_weights = torch.tensor(
             EMOTION_VALENCE, dtype=probs.dtype, device=probs.device
@@ -198,31 +203,11 @@ class EmotionalStateMemory:
             probs, self_ref, habituation_factor
         )
 
-        healthy_emb = self.profile_embeddings[PROFILE_IDS["healthy"]]
-        depressed_emb = self.profile_embeddings[PROFILE_IDS["depressed"]]
-        resilient_emb = self.profile_embeddings[PROFILE_IDS["resilient"]]
-
-        if valence > 0.05:
-            target = 0.7 * healthy_emb + 0.3 * resilient_emb
-        elif valence < -0.05:
-            target = depressed_emb
-        else:
-            target = self.profile_state
-
-        impact_strength = (
-            abs(valence)
-            * (1.0 + self_ref)
-            * abs(habituation_factor)
-        )
-        if valence < 0:
-            impact_strength *= 2.5
-
-        shift_vector = (
-            self.profile_state
-            + impact_strength * (target - self.profile_state)
-        )
+        # Older saves can hold a mixture of profiles. Relax that mixture
+        # toward the selected regulation profile independently of text valence.
+        profile_baseline = self.profile_embeddings[PROFILE_IDS[self.initial_profile]]
         return (
-            shift_vector,
+            profile_baseline,
             valence,
             self_ref,
             habituation_factor,
@@ -255,7 +240,12 @@ class EmotionalStateMemory:
         return self.profile_state.unsqueeze(0).expand(batch_size, -1)
 
     def get_emotion_vec(self, batch_size=1):
-        return self.emotion_state.unsqueeze(0).expand(batch_size, -1)
+        return self.current_emotions().unsqueeze(0).expand(batch_size, -1)
+
+    def get_emotion_delta(self, batch_size=1):
+        """Return deviations from the selected profile's resting intensities."""
+        baseline = self._profile_emotion_tensor(PROFILE_EMOTION_BASELINES)
+        return self.get_emotion_vec(batch_size) - baseline
 
     def get_mood_summary(self):
         state = self.profile_state.unsqueeze(0)
@@ -274,14 +264,14 @@ class EmotionalStateMemory:
         return max(summary, key=summary.get)
 
     def get_emotion_summary(self):
-        state = self.emotion_state.detach().cpu()
+        state = self.current_emotions().detach().cpu()
         return {
             name: state[index].item()
             for index, name in enumerate(EMOTION_NAMES)
         }
 
     def get_dominant_emotion(self):
-        return EMOTION_NAMES[int(self.emotion_state.argmax().item())]
+        return EMOTION_NAMES[int(self.current_emotions().argmax().item())]
 
     def get_emotion_trend(self):
         trend = self.emotion_trend.detach().cpu()
@@ -291,13 +281,13 @@ class EmotionalStateMemory:
         }
 
     def get_internal_valence(self):
+        state = self.current_emotions()
         weights = torch.tensor(
             EMOTION_VALENCE,
-            dtype=self.emotion_state.dtype,
-            device=self.emotion_state.device,
+            dtype=state.dtype,
+            device=state.device,
         )
-        total = self.emotion_state.sum().clamp_min(1e-8)
-        return torch.dot(self.emotion_state, weights).div(total).item()
+        return (torch.dot(state, weights) / state.sum().clamp_min(1e-8)).item()
 
     def get_valence_trend(self, last_n=10):
         recent = list(self.interaction_history)[-last_n:]
@@ -357,50 +347,65 @@ class EmotionalStateMemory:
     def load(self, path):
         with open(path, "r", encoding="utf-8") as file:
             data = json.load(file)
+        if not isinstance(data, dict):
+            raise ValueError("Emotional state must be a JSON object")
+
+        version = data.get("state_version", 1)
+        if version not in (1, STATE_VERSION):
+            raise ValueError(f"Unsupported emotional state version: {version}")
 
         profile_data = data.get(
             "profile_state", data.get("emotional_state")
         )
         if profile_data is None:
             raise ValueError("State file contains no profile state")
-        self.profile_state = torch.tensor(
+        profile_state = torch.tensor(
             profile_data, dtype=torch.float32, device=self.device
         )
+        if profile_state.shape != self.profile_embeddings.shape[1:] or not profile_state.isfinite().all():
+            raise ValueError("Invalid regulation profile vector")
 
-        self.initial_profile = data.get("initial_profile", "depressed")
-        if self.initial_profile not in PROFILE_IDS:
-            self.initial_profile = "depressed"
-        self.momentum = data.get("momentum", self.momentum)
+        profile = data.get("initial_profile", "depressed")
+        if profile not in PROFILE_IDS:
+            raise ValueError(f"Unknown profile: {profile}")
+        momentum = float(data.get("momentum", self.momentum))
+        if not 0 <= momentum <= 1:
+            raise ValueError("Profile momentum must be in [0, 1]")
 
-        emotion_data = data.get("emotion_state")
-        if (
-            data.get("state_version", 1) >= STATE_VERSION
-            and isinstance(emotion_data, list)
-            and len(emotion_data) == NUM_EMOTIONS
-        ):
-            self.emotion_state = torch.tensor(
-                emotion_data, dtype=torch.float32, device=self.device
-            ).clamp_(0.0, 1.0)
+        if version == STATE_VERSION:
+            if "emotion_state" not in data or "emotion_trend" not in data:
+                raise ValueError("Version 2 state requires emotion intensities and trend")
+            emotion_state = torch.tensor(
+                data["emotion_state"], dtype=torch.float32, device=self.device
+            )
+            emotion_trend = torch.tensor(
+                data["emotion_trend"], dtype=torch.float32, device=self.device
+            )
         else:
             # Version-1 migration: initialize transients at the selected
             # profile baseline while preserving the learned 256-d state.
-            self.emotion_state = self._profile_emotion_tensor(
-                PROFILE_EMOTION_BASELINES
+            emotion_state = self._profile_emotion_tensor(
+                PROFILE_EMOTION_BASELINES, profile
             )
-
-        trend_data = data.get("emotion_trend")
-        if isinstance(trend_data, list) and len(trend_data) == NUM_EMOTIONS:
-            self.emotion_trend = torch.tensor(
-                trend_data, dtype=torch.float32, device=self.device
-            )
-        else:
-            self.emotion_trend = torch.zeros(
+            emotion_trend = torch.zeros(
                 NUM_EMOTIONS, device=self.device
             )
 
-        self.last_update_timestamp = data.get(
-            "last_update_timestamp", time.time()
-        )
+        last_update = float(data.get("last_update_timestamp", time.time()))
+        if not math.isfinite(last_update):
+            raise ValueError("Invalid emotion update timestamp")
+        if any(
+            values.shape != (NUM_EMOTIONS,) or not values.isfinite().all()
+            for values in (emotion_state, emotion_trend)
+        ):
+            raise ValueError("Invalid emotion intensities or trend")
+
+        self.profile_state = profile_state
+        self.initial_profile = profile
+        self.momentum = momentum
+        self.emotion_state = emotion_state.clamp(0.0, 1.0)
+        self.emotion_trend = emotion_trend
+        self.last_update_timestamp = last_update
         self._pending_emotion_state = None
         self.interaction_history = deque(maxlen=200)
         for item in data.get("history", []):

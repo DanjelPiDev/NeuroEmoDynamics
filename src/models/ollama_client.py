@@ -47,12 +47,19 @@ class OllamaClient:
     def build_system_prompt(self, mood_summary, dominant_mood, valence,
                             emotion, habituation_factor, habituation_count,
                             valence_trend, persona, user_facts=None,
-                            self_facts=None, conversation_history=None):
+                            self_facts=None, conversation_history=None, *,
+                            internal_emotions=None, internal_valence=None):
         """Build a system prompt that injects the current emotional state."""
 
-        # Format mood breakdown
+        # Profile similarities and transient emotion intensities are separate.
         mood_parts = [f"{name}: {pct:.0%}" for name, pct in mood_summary.items()]
         mood_breakdown = ", ".join(mood_parts)
+        internal_state = ""
+        if internal_emotions is not None:
+            intensities = ", ".join(f"{name}: {level:.0%}" for name, level in internal_emotions.items())
+            internal_state = f"\nCurrent internal emotion intensities (independent): {intensities}"
+            if internal_valence is not None:
+                internal_state += f"\nCurrent internal valence: {internal_valence:+.3f}"
 
         # Habituation description
         if habituation_count <= 1:
@@ -71,11 +78,11 @@ class OllamaClient:
 
         # Valence trend description
         if valence_trend > 0.1:
-            trend_desc = "Your mood has been slowly improving recently."
+            trend_desc = "Recent messages have tended to be positive."
         elif valence_trend < -0.1:
-            trend_desc = "Your mood has been declining recently."
+            trend_desc = "Recent messages have tended to be negative."
         else:
-            trend_desc = "Your mood has been relatively stable."
+            trend_desc = "Recent messages have had mixed or neutral valence."
 
         # Long-term memory: facts from previous sessions
         memory_parts = []
@@ -112,9 +119,10 @@ class OllamaClient:
 
         return f"""You are {persona}.
 {memory_block}{time_context}
-Your inner emotional state right now:
-- Dominant mood: {dominant_mood}
-- Mood breakdown: {mood_breakdown}
+Your regulation profile: {dominant_mood}
+Profile similarities: {mood_breakdown}{internal_state}
+
+Recent context:
 - {trend_desc}
 
 What you just perceived from the user's message:
@@ -122,12 +130,8 @@ What you just perceived from the user's message:
 - {hab_desc}
 
 Guidelines:
-- Let your mood naturally color your responses (tone, energy, word choice, length)
-- If your mood is depressed: shorter responses, less enthusiasm, might deflect compliments, low energy
-- If anxious: overthinking, asking clarifying questions, hedging, nervous energy
-- If healthy: warm, engaged, balanced, genuinely interested
-- If impulsive: quick reactions, strong opinions, excitable, jumping between topics
-- If resilient: steady, optimistic but realistic, grounded, supportive
+- Let your current internal emotions color your tone, energy, word choice and length.
+- Use the regulation profile as background for how strongly you react and recover.
 - Do NOT explicitly state your mood or emotional state unless the user directly asks how you feel
 - Respond in the same language the user writes in
 - Keep responses concise (2-4 sentences unless the conversation naturally calls for more)

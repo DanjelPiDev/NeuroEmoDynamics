@@ -14,7 +14,7 @@ from safetensors.torch import load_file
 from config.emotions import EMOTION_NAMES, PROFILE_IDS
 from data.synthetic_data import generate_synthetic_data
 from models.emotional_state_memory import EmotionalStateMemory
-from models.llama_client import LlamaClient
+from models.llama_client import LlamaClient, find_llama_checkpoint_dir
 from models.neuro_emotional_dynamics import NeuroEmoDynamics
 from models.ollama_client import OllamaClient
 from models.state_projector import build_state_vector
@@ -24,7 +24,7 @@ from utils.perspective_transform import transform_perspective
 _SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_CHECKPOINT = os.path.join(_SRC_DIR, "checkpoints", "neuro_emo_dynamics_v10q1.safetensors")
 DEFAULT_STATE_PATH = os.path.join(_SRC_DIR, "checkpoints", "states", "autosave.json")
-LLAMA_LORA_DIR = os.path.join(_SRC_DIR, "checkpoints", "llama_lora")
+CHECKPOINT_ROOT = os.path.join(_SRC_DIR, "checkpoints")
 
 # Same settings as the PyQt UI.
 BATCH_SIZE = 16
@@ -105,7 +105,7 @@ class NEDSession:
         """Create (and for Llama-LoRA, load) the chat backend; slow on first call."""
         if self.client is None:
             if self.backend == "llama":
-                self.client = LlamaClient(LLAMA_LORA_DIR)
+                self.client = LlamaClient(find_llama_checkpoint_dir(CHECKPOINT_ROOT), device=self.device)
                 self.client.load()
             else:
                 self.client = OllamaClient(model=self.ollama_model)
@@ -128,16 +128,19 @@ class NEDSession:
 
         with torch.no_grad():
             text_embedding = self.model.text_encoder(text_tensor).mean(dim=0)
-            _, _, logits, aux_logits, serotonin, dopamine, norepinephrine, self_ref_score = self.model(
-                sensory_input, reward_signal, text_tensor, profile_ids, profile_vec=profile_vec
+            _, _, _, aux_logits, serotonin, dopamine, norepinephrine, self_ref_score = self.model(
+                sensory_input, reward_signal, text_tensor, profile_ids, profile_vec=profile_vec,
+                emotion_delta=self.esm.get_emotion_delta(BATCH_SIZE),
             )
 
-        probs = torch.softmax(logits.mean(dim=0), dim=0)
-        predicted = sorted({EMOTION_NAMES[i] for i in logits.argmax(dim=1).tolist()})
+        probs = torch.softmax(aux_logits.float().mean(dim=0), dim=0)
+        predicted = [EMOTION_NAMES[probs.argmax().item()]]
         shift_vector, valence, self_ref, hab_factor, hab_count = self.esm.compute_emotional_impact(
             aux_logits, (serotonin, dopamine, norepinephrine), self_ref_score, text_embedding=text_embedding
         )
         self.esm.update(shift_vector, text=text, valence=valence)
+        with torch.no_grad():
+            neuro = self.model.neuromodulate(self.esm.get_profile_vec(), self.esm.get_emotion_delta())
         self._append_history("user", text)
 
         return {
@@ -149,7 +152,7 @@ class NEDSession:
             "self_ref": self_ref,
             "habituation_factor": hab_factor,
             "habituation_count": hab_count,
-            "neuro": (serotonin, dopamine, norepinephrine),
+            "neuro": neuro,
         }
 
     def reply(self, processed):
@@ -159,13 +162,15 @@ class NEDSession:
         if isinstance(client, LlamaClient):
             serotonin, dopamine, norepinephrine = processed["neuro"]
             state_vec = build_state_vector(
-                emotional_state=self.esm.emotional_state,
+                emotional_state=self.esm.profile_state,
                 serotonin=serotonin,
                 dopamine=dopamine,
                 norepinephrine=norepinephrine,
                 emotion_probs=processed["probs"],
                 valence=processed["valence"],
                 habituation_factor=processed["habituation_factor"],
+                emotion_state=self.esm.get_emotion_vec(),
+                emotion_trend=self.esm.emotion_trend,
             ).squeeze(0)
             response = client.chat(
                 processed["text"], state_vec, history, persona=self.persona,
@@ -174,7 +179,7 @@ class NEDSession:
         else:
             system_prompt = client.build_system_prompt(
                 mood_summary=self.esm.get_mood_summary(),
-                dominant_mood=self.esm.get_dominant_mood(),
+                dominant_mood=self.esm.initial_profile,
                 valence=processed["valence"],
                 emotion=", ".join(processed["predicted"]),
                 habituation_factor=processed["habituation_factor"],
@@ -184,6 +189,8 @@ class NEDSession:
                 user_facts=self.esm.user_facts,
                 self_facts=self.esm.self_facts,
                 conversation_history=self.conversation_history,
+                internal_emotions=self.esm.get_emotion_summary(),
+                internal_valence=self.esm.get_internal_valence(),
             )
             response = client.chat(processed["text"], system_prompt, history)
 
@@ -214,6 +221,7 @@ class NEDSession:
             raise ValueError(f"Unknown profile: {profile}")
         self.profile = profile
         self.esm.reset(profile)
+        self.model.prev_feedback.zero_()
 
     def save(self):
         os.makedirs(os.path.dirname(self.state_path), exist_ok=True)

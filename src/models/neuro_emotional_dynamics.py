@@ -2,18 +2,21 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from qlif_layers.qlif_layer import QLIFLayer
+from config.emotions import EMOTION_TO_ID, NUM_EMOTIONS, NUM_PROFILES
 from models.text_encoder import TextEncoder
 
 
 class NeuroEmoDynamics(nn.Module):
     def __init__(self, vocab, embed_dim=100, text_hidden_dim=128,
-                 modulation_dim=1024, num_classes=6, num_profiles=5, batch_size=16):
+                 modulation_dim=1024, num_classes=NUM_EMOTIONS, num_profiles=NUM_PROFILES, batch_size=16):
         super().__init__()
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
 
         # ===== Profile modulation =====
         self.num_profiles = num_profiles
         self.profile_embedding = nn.Embedding(num_profiles, 256)
+        self.emotion_projection = nn.Linear(NUM_EMOTIONS, 256, bias=False)
+        nn.init.zeros_(self.emotion_projection.weight)
         self.neuromod_gates = nn.ModuleDict({
             'serotonin':      nn.Linear(256, 512),          # -> PFC gain
             'norepinephrine': nn.Linear(256, 256),          # -> Amygdala gain
@@ -103,23 +106,31 @@ class NeuroEmoDynamics(nn.Module):
         self.register_buffer("prev_feedback", torch.zeros(batch_size, 512))
         self.to(self.device)
 
-    def forward(self, sensory_input, reward_signal, text_input, profile_ids=None, profile_vec=None):
-        device = self.device
+    def neuromodulate(self, profile_vec, emotion_delta=None):
+        """Apply the current emotion deviation to the existing profile gates."""
+        profile_vec = profile_vec.to(self.profile_embedding.weight.device)
+        if emotion_delta is not None:
+            emotion_delta = emotion_delta.to(device=profile_vec.device, dtype=profile_vec.dtype)
+            profile_vec = profile_vec + self.emotion_projection(emotion_delta)
+        serotonin = torch.sigmoid(self.neuromod_gates["serotonin"](profile_vec))
+        dopamine = torch.sigmoid(self.neuromod_gates["dopamine"](profile_vec))
+        norepinephrine = 1.0 + torch.sigmoid(self.neuromod_gates["norepinephrine"](profile_vec))
+        return serotonin, dopamine, norepinephrine
+
+    def forward(self, sensory_input, reward_signal, text_input, profile_ids=None,
+                profile_vec=None, emotion_delta=None, carry_feedback=True):
+        device = self.profile_embedding.weight.device
 
         # ===== Neuromodulation profiles =====
-        if profile_vec is not None:
-            profile_vec = profile_vec.to(device)
-        else:
+        if profile_vec is None:
             profile_vec = self.profile_embedding(profile_ids.to(device))
-        serotonin      = torch.sigmoid(self.neuromod_gates['serotonin'](profile_vec))        # (B,512)
-        norepinephrine = 1.0 + torch.sigmoid(self.neuromod_gates['norepinephrine'](profile_vec))  # (B,256)
-        dopamine       = torch.sigmoid(self.neuromod_gates['dopamine'](profile_vec))         # (B,1024)
+        serotonin, dopamine, norepinephrine = self.neuromodulate(profile_vec, emotion_delta)
 
         # ===== Text =====
         text_encoding = self.text_encoder(text_input)
         aux_logits = self.final_classifier(text_encoding)
         aux_probs = F.softmax(aux_logits, dim=1)
-        positive_scores = (aux_probs[:, 1] + aux_probs[:, 5]).unsqueeze(1)
+        positive_scores = (aux_probs[:, EMOTION_TO_ID["joy"]] + aux_probs[:, EMOTION_TO_ID["love"]]).unsqueeze(1)
 
         gate = torch.sigmoid(self.text_gate(text_encoding))
         self_ref_flag = self.get_self_reference_flag(text_input, self.id_to_word).to(device)
@@ -135,13 +146,15 @@ class NeuroEmoDynamics(nn.Module):
         else:
             sensory_seq = sensory_input  # (T,B,512)
         T, B, _ = sensory_seq.shape
+        feedback = self.prev_feedback
+        if not carry_feedback or feedback.size(0) != B:
+            feedback = sensory_seq.new_zeros((B, feedback.size(1)))
 
         # Broadcasting Serotonin over time
         sero_T = serotonin.unsqueeze(0).expand(T, -1, -1)  # (T,B,512)
 
         # ===== PFC LIF with Gain-Modulation (Serotonin) =====
         pfc_spikes, _ = self.prefrontal(sensory_seq, external_modulation=sero_T)
-        pfc_last = pfc_spikes[-1].float() * serotonin + self.prev_feedback  # (B,512)
 
         # ===== Time-Distributed PFC Output to Subsystems =====
         pfc_seq_float = pfc_spikes.float()  # (T,B,512)
@@ -176,20 +189,20 @@ class NeuroEmoDynamics(nn.Module):
         integ_input = torch.cat([
             amyg_vec, hipp_vec, thal_vec,
             cross_ah, cross_ht, cross_ta,
-            self.prev_feedback[:, :256]
+            feedback[:, :256]
         ], dim=-1)  # (B, 7*256) = (B,1792)
 
         integ_out = self.integrator(integ_input)  # (B,1024)
 
-        new_feedback = self.feedback(integ_out).detach().clamp_(-10.0, 10.0)
-        self.prev_feedback = new_feedback
+        if carry_feedback:
+            self.prev_feedback = self.feedback(integ_out).detach().clamp_(-10.0, 10.0)
 
         text_mod = self.text_norm(text_mod)
         integ_out = self.integ_norm(integ_out)
 
         override_score = torch.sigmoid(self.text_override_layer(text_mod))
         override_boost = (positive_scores * self_ref_score) * 1.5
-        override_score = torch.clamp(override_score + override_boost, 0, 1.5)
+        override_score = torch.clamp(override_score + override_boost, 0, 1)
 
         w = self.fusion_gate(torch.cat([text_mod, integ_out], dim=-1))
         w = torch.max(w, override_score)
@@ -232,8 +245,10 @@ class NeuroEmoDynamics(nn.Module):
             tokens = text.lower().split()
             flag = 1.0 if any(token in first_person_pronouns for token in tokens) else 0.0
             flags.append(flag)
-        return torch.tensor(flags, dtype=torch.float32).unsqueeze(1).to(self.device)
+        return torch.tensor(flags, dtype=torch.float32, device=token_tensor.device).unsqueeze(1)
 
     @staticmethod
-    def compute_depression_score(voltages):
+    def compute_voltage_variability(voltages):
         return voltages.var(dim=0, unbiased=False).mean()
+
+    compute_depression_score = compute_voltage_variability  # Legacy API alias.

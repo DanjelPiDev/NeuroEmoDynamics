@@ -37,55 +37,54 @@ Uses an enhanced Quantum Leaky Integrate-and-Fire (QLIF) model with:
 
 ### Psychological Profiles
 
-Five discrete profiles, each with a unique neuromodulatory signature:
+Five regulation profiles with different resting levels, response gains, and recovery rates. The table lists synthetic baseline targets for the model's neuromodulatory gates.
 
 | Profile | Serotonin | Dopamine | Norepinephrine | Characteristics |
 |---------|-----------|----------|----------------|-----------------|
 | **Depressed** | 0.3 | 0.4 | 0.6 | Low motivation, sadness bias |
-| **Anxious** | 0.6 | 0.5 | 0.8 | High arousal, fear/anger bias |
+| **Anxious** | 0.6 | 0.5 | 0.8 | Stronger fear response and slower fear recovery |
 | **Healthy** | 0.8 | 0.7 | 0.5 | Balanced, joy/love bias |
-| **Impulsive** | 0.5 | 0.6 | 0.7 | High reactivity, anger/fear bias |
+| **Impulsive** | 0.5 | 0.6 | 0.7 | Stronger anger response |
 | **Resilient** | 0.7 | 0.5 | 0.6 | Stable, recovery-oriented |
 
-During training, 30% of batches use **profile interpolation** (e.g., 70% healthy + 30% anxious) to teach the model continuous emotional blends.
+Training samples profiles independently of text labels. By default, 30% of batches use **profile interpolation** to train on mixtures of regulation profiles.
 
 ### Emotional State Memory (ESM)
 
-A continuous 256-dimensional emotional state vector that evolves over conversation:
+The memory keeps a 256-dimensional regulation profile and six independent transient intensities for sadness, joy, love, anger, fear, and surprise. Several emotions can remain active together. Intensities recover toward their profile baselines across turns and during idle time.
 
-- **Momentum-based smoothing** (default 0.85): Smooth transitions instead of discrete jumps.
-- **Habituation**: Repeated messages lose impact (30% per repetition). After 3+ repetitions, effects can reverse (e.g., a compliment becomes perceived as sarcastic).
-- **Negativity bias**: Negative inputs hit 2.5x harder than positive ones (realistic depression modeling).
-- **Self-reference boost**: First-person statements ("I am strong") get 2x emotional impact.
-- **Valence tracking**: Continuous -1 to +1 scale with trend detection (improving/declining/stable).
-- **Persistence**: State, conversation history, and extracted user/self facts are saved/loaded across sessions.
+- **Profile momentum** (default 0.85) controls how a restored profile mixture settles toward the selected profile.
+- **Habituation** reduces the effect of repeated messages. Frequent positive repetition can add mild irritation.
+- **Self-reference** increases the strength of the response to an input.
+- **Valence** summarizes internal emotions and incoming text separately. Surprise has a neutral default valence.
+- **Persistence** stores intensities and their last change in version-2 JSON. Older states retain the profile, history, and facts and start transients at the profile baseline.
 
 ### Text Processing & Emotional Override
 
 - **Text Encoder**: Embedding + Bidirectional LSTM producing a 1024-dim representation.
-- **Gating mechanism**: Text can override neural dynamics (e.g., *"I feel strong"* can shift a depressed profile toward joy).
+- **Separate text evidence**: A text-only prediction drives the emotional state. The QSNN also produces a fused emotion prediction from text and simulated neural activity.
 - **Self-reference detection**: Identifies first-person pronouns to amplify self-directed statements.
 - **Perspective transform**: Converts second-person to first-person (e.g., "You look great" -> "I look great") to simulate internalization.
 
 ### Conversational AI (Two Backends)
 
 #### Ollama (Text-Prompt Based)
-- Sends a rich system prompt describing current mood, neurotransmitter levels, and valence trend to a local Ollama instance.
+- Sends the current internal intensities, regulation profile, and perceived text emotion to a local Ollama instance.
 - The LLM generates responses conditioned on the emotional state description.
 - Supports configurable model names and persona.
 - **Fact extraction**: Periodically extracts user/self facts from conversation to maintain persistent context.
 
 #### Llama-LoRA (State-Vector Based)
 - Runs Llama3-8B-Instruct locally with a fine-tuned LoRA adapter.
-- A **StateVectorProjector** maps the raw 267-dim SNN state vector directly into 4 virtual prefix tokens for Llama3.
+- A **StateVectorProjector** maps the 279-dimensional v2 state vector into 4 virtual prefix tokens. It contains separate slots for the perceived emotion probabilities, internal intensities, and their last update. The legacy adapter continues to use the original 267 features.
 - The LLM processes `[virtual_tokens] [context] [user_message]`, conditioning its response on the numerical emotional state.
 - Advantage: Direct state encoding instead of lossy text approximation.
 
 ### Interactive Desktop UI (PyQt5)
 
 - **Profile selector** to switch between the 5 psychological profiles.
-- **Momentum slider** (0.50 -- 0.99) to adjust emotional state smoothing.
-- **Emotional state display**: Dominant mood with color coding, valence trend, and profile similarity bars.
+- **Profile momentum slider** (0.50 -- 0.99) controls profile recovery.
+- **Emotional state display**: Regulation profile, six intensity bars with changes from the last turn, and separate internal and text valence.
 - **Chat interface** with annotated interaction history (detected emotions, valence, habituation, mood shifts).
 - **Membrane voltage plot**: Real-time visualization of average striatum voltage.
 - **State management**: Save, load, and reset emotional state. Auto-save/restore on exit/launch.
@@ -142,6 +141,8 @@ cd NeuroEmoDynamics
 
 # Install dependencies
 pip install -r requirements.txt
+# For two sibling checkouts, use the current QLIF implementation.
+python -m pip install -e ../snn-o1
 ```
 
 **Additional requirements:**
@@ -157,7 +158,9 @@ cd src
 python -m models.train.train_ned_model
 ```
 
-Training uses the [dair-ai/emotion](https://huggingface.co/datasets/dair-ai/emotion) dataset (6 classes: sadness, joy, love, anger, fear, surprise) with mixed precision, profile-biased sampling, and a multi-component loss (cross-entropy + neuromod consistency + coherence + focal + auxiliary).
+Training uses the [dair-ai/emotion](https://huggingface.co/datasets/dair-ai/emotion) dataset and evaluates the fused and text-only classifiers separately. Synthetic histories generate the conditioning state independently of the current text label and teach the emotion projection to shift the neuromodulator gates.
+
+The trainer writes `checkpoints/neuro_emo_dynamics_v11.safetensors` by default (relative to `src/`). Select it in the UI or pass it to the bridge server with `--checkpoint`. The shipped v10 checkpoint still loads. Its new projection starts at zero, so the emotion state begins modulating its gates once trained weights are loaded.
 
 ### Training the Llama LoRA Adapter (Optional)
 
@@ -169,9 +172,11 @@ python -m models.train.train_llama_lora --resume   # continue after Ctrl+C or a 
 
 Fine-tunes Llama3-8B-Instruct on [facebook/empathetic_dialogues](https://huggingface.co/datasets/facebook/empathetic_dialogues) with state vector conditioning via a learned projector.
 Uses QLoRA (4-bit NF4 base model), pads each batch only to its longest sample and groups batches by length.
-A resumable checkpoint is written to `checkpoints/llama_lora/last/` every 400 steps and on Ctrl+C. Validation runs
+A resumable checkpoint is written to `checkpoints/llama_lora_v2/last/` every 400 steps and on Ctrl+C. Validation runs
 every 400 steps; training stops early after 3 evaluations without improvement. On an RTX 4080 SUPER a step takes
 0.4-1.4 s (depending on other GPU load), so one epoch (~2,300 steps) takes roughly 15-45 minutes at 9-13 GB VRAM.
+
+Train NED v11 first or pass another NED checkpoint with `--ned-checkpoint`. The app selects the v2 adapter once it has a saved config and falls back to the shipped adapter otherwise.
 
 ### Running the UI
 
@@ -180,17 +185,17 @@ cd src
 python ui/ned_ui.py
 ```
 
+Run the emotion regression tests from `src/` with `python -m unittest discover -s ../tests`.
+
 ## How It Works
 
 ### 1. Profile-Based Neuromodulation
 
-Each psychological profile is assigned a neuromodulatory signature. These modulate serotonin, dopamine, and norepinephrine levels, influencing emotional response, cognitive flexibility, and attention regulation.
+The profile defines the resting gate levels. A trainable projection of the current six-emotion deviation changes these gates for the next QSNN pass. The gate names and targets are simulation parameters.
 
 ### 2. Text Processing & Emotional Override
 
-The text encoder extracts linguistic features. Gating layers determine if textual information can override the emotional profile:
-- A **depressed** profile reading *"I feel strong"* may shift towards **joy**.
-- An **anxious** profile reading *"Everything is fine"* may reduce fear responses.
+The text encoder produces six emotion probabilities from the input. An angry text can raise anger under any regulation profile. The profile controls the reaction strength and recovery.
 
 ### 3. Spiking Network & Decision Making
 
@@ -198,12 +203,12 @@ PFC processes sensory input and modulates emotional states. Feedback from the am
 
 ### 4. Emotional State Evolution
 
-The ESM tracks how the emotional state changes over conversation. Instead of discrete category switches, the 256-dim state vector smoothly evolves via exponential moving average. Habituation prevents repeated messages from having full effect, and negativity bias makes recovery from negative states harder -- modeling realistic psychological dynamics.
+Each turn updates all six intensities. Between messages the state decays toward its baseline, so a new reaction can overlap with emotions left over from prior turns.
 
 ### 5. Conversational Response
 
 Based on the current emotional state, one of two backends generates a response:
-- **Ollama**: Receives a text description of the current mood, neurotransmitter levels, and conversation history.
+- **Ollama**: Receives a text description of the current internal state and the latest perceived emotion.
 - **Llama-LoRA**: Receives the raw state vector as virtual prefix tokens, conditioning the response directly on the numerical emotional state.
 
 ## References

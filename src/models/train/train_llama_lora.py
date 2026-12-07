@@ -1,7 +1,7 @@
 """
 Fine-tune Llama3-8B-Instruct with QLoRA to understand raw SNN state vectors.
 
-The state vector (267 dims) is projected into Llama3's embedding space as
+The state vector (279 dims) is projected into Llama3's embedding space as
 virtual prefix tokens. The model learns to condition its responses on the
 emotional state encoded in these vectors.
 
@@ -46,10 +46,10 @@ from models.state_projector import StateVectorProjector, emotion_label_to_state_
 
 LLAMA_MODEL_ID = "meta-llama/Meta-Llama-3-8B-Instruct"
 NED_CHECKPOINT = os.path.join(
-    os.path.dirname(__file__), "..", "..", "checkpoints", "neuro_emo_dynamics_v10q1.safetensors"
+    os.path.dirname(__file__), "..", "..", "checkpoints", "neuro_emo_dynamics_v11.safetensors"
 )
 
-OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "checkpoints", "llama_lora")
+OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "checkpoints", "llama_lora_v2")
 NUM_EPOCHS = 1
 BATCH_SIZE = 16         # pairs are short (~33 tokens on average), so no accumulation needed
 GRAD_ACCUM_STEPS = 1
@@ -75,7 +75,7 @@ class EmpatheticDialoguesDataset(Dataset):
     """Wraps facebook/empathetic_dialogues for state-vector-conditioned training.
 
     Text is tokenized once up front. Each sample:
-        - state_vector: (267,) synthetic SNN state based on emotion label (fresh noise per access)
+        - state_vector: (279,) synthetic profile, text evidence and emotion history
         - input_ids: "[user_message][listener_response]<eos>" (unpadded)
         - labels: -100 for user tokens, token ids for response tokens
     """
@@ -217,9 +217,9 @@ class StateConditionedLlama(nn.Module):
         )
 
 
-def load_ned_profile_embeddings():
+def load_ned_profile_embeddings(checkpoint=NED_CHECKPOINT):
     """Load profile embeddings directly from the NED checkpoint file."""
-    state_dict = load_file(NED_CHECKPOINT)
+    state_dict = load_file(checkpoint)
     profile_embeddings = state_dict["profile_embedding.weight"].detach().clone()
     print(f"Loaded NED profile embeddings: {profile_embeddings.shape}")
     return profile_embeddings
@@ -337,6 +337,7 @@ def parse_args():
     parser.add_argument("--eval-every", type=int, default=EVAL_EVERY)
     parser.add_argument("--save-every", type=int, default=SAVE_EVERY)
     parser.add_argument("--output-dir", default=OUTPUT_DIR)
+    parser.add_argument("--ned-checkpoint", default=NED_CHECKPOINT)
     return parser.parse_args()
 
 
@@ -356,7 +357,9 @@ def main():
     print("=" * 60)
 
     print("\n[1/5] Loading NED profile embeddings...")
-    profile_embeddings = load_ned_profile_embeddings()
+    if not os.path.isfile(args.ned_checkpoint):
+        sys.exit(f"NED checkpoint missing: {args.ned_checkpoint}. Run train_ned_model first.")
+    profile_embeddings = load_ned_profile_embeddings(args.ned_checkpoint)
 
     print(f"\n[2/5] Loading {LLAMA_MODEL_ID} in 4-bit...")
     tokenizer = AutoTokenizer.from_pretrained(LLAMA_MODEL_ID)

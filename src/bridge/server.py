@@ -30,7 +30,8 @@ class NEDServer:
 
     def snapshot(self):
         esm = self.session.esm
-        return EmotionSnapshot.from_esm(esm, neuro=neuro_from_model(self.session.model, esm.profile_state))
+        neuro = neuro_from_model(self.session.model, esm.profile_state, esm.get_emotion_delta())
+        return EmotionSnapshot.from_esm(esm, neuro=neuro)
 
     def run(self, preload_chat=True):
         # Start the bridge first so Unreal can show the loading progress.

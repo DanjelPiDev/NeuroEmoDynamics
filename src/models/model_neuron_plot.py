@@ -9,26 +9,6 @@ from utils.helper_functions import build_vocab
 
 dataset = load_dataset("emotion")
 texts = dataset["train"]["text"]
-labels = dataset["train"]["label"]
-
-# Map emotions to psychological profiles
-# 0: "sadness", 1: "joy", 2: "love", 3: "anger", 4: "fear", 5: "surprise"
-emotion_to_profile = {
-    0: 'depressed',  # sadness
-    1: 'healthy',  # joy
-    2: 'healthy',  # love
-    3: 'impulsive',  # anger
-    4: 'anxious',  # fear
-    5: 'resilient'  # surprise / healthy too?
-}
-
-profile_to_idx = {
-    'depressed': 0,
-    'anxious': 1,
-    'healthy': 2,
-    'impulsive': 3,
-    'resilient': 4
-}
 
 # Prepare datasets and vocabulary
 vocab = build_vocab(texts, min_freq=2, max_size=30000)
@@ -36,7 +16,7 @@ vocab = build_vocab(texts, min_freq=2, max_size=30000)
 # -------------------------------
 model = NeuroEmoDynamics(vocab)
 state_dict = load_file("../checkpoints/neuro_emo_dynamics_v4.safetensors")
-model.load_state_dict(state_dict)
+model.load_state_dict(state_dict, strict=False)
 model.eval()
 # -------------------------------
 

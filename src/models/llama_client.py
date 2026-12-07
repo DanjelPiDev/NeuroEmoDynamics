@@ -1,6 +1,6 @@
 """Direct Llama3 client with LoRA adapter and SNN state vector projection.
 
-Replaces OllamaClient — no Ollama needed. Llama3 reads the raw SNN state
+Replaces OllamaClient, no Ollama needed. Llama3 reads the raw SNN state
 vector through learned virtual prefix tokens instead of a text system prompt.
 """
 
@@ -19,6 +19,14 @@ from models.state_projector import StateVectorProjector
 MAX_PROMPT_TOKENS = 1024
 
 
+def find_llama_checkpoint_dir(checkpoint_root):
+    """Prefer the v2 adapter once a completed checkpoint is available."""
+    v2 = os.path.join(checkpoint_root, "llama_lora_v2")
+    if os.path.isfile(os.path.join(v2, "config.json")):
+        return v2
+    return os.path.join(checkpoint_root, "llama_lora")
+
+
 class LlamaClient:
     """Local Llama3 client that understands raw SNN state vectors."""
 
@@ -31,6 +39,10 @@ class LlamaClient:
         config_path = os.path.join(checkpoint_dir, "config.json")
         with open(config_path) as f:
             self.config = json.load(f)
+
+        self.state_dim = self.config.get("state_dim", StateVectorProjector.LEGACY_STATE_DIM)
+        if self.state_dim not in (StateVectorProjector.LEGACY_STATE_DIM, StateVectorProjector.STATE_DIM):
+            raise ValueError(f"Unsupported Llama state vector dimension: {self.state_dim}")
 
         self.checkpoint_dir = checkpoint_dir
         self.model = None
@@ -73,6 +85,7 @@ class LlamaClient:
         self.projector = StateVectorProjector(
             hidden_size=cfg["hidden_size"],
             num_virtual_tokens=cfg["num_virtual_tokens"],
+            state_dim=self.state_dim,
         ).to(self.device).to(self.torch_dtype)
 
         proj_path = os.path.join(self.checkpoint_dir, "projector.pt")
@@ -96,7 +109,7 @@ class LlamaClient:
 
         Args:
             user_message: str, the user's latest message
-            state_vector: (267,) tensor from build_state_vector()
+            state_vector: (279,) or legacy (267,) tensor from build_state_vector()
             history: list of {"role": ..., "content": ...} dicts
             persona: str, who the assistant should be
             user_facts: list[str], known facts about the user
@@ -108,6 +121,10 @@ class LlamaClient:
         Returns:
             str: the assistant's response text
         """
+        if self.state_dim == StateVectorProjector.LEGACY_STATE_DIM:
+            state_vector = state_vector[..., :self.state_dim]
+        if state_vector.shape[-1] != self.state_dim:
+            raise ValueError(f"This Llama adapter requires {self.state_dim} state features")
         self.load()
         context_parts = [f"You are {persona}."]
         if self_facts:

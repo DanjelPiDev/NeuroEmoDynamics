@@ -29,6 +29,24 @@ NUM_PROFILES = len(PROFILE_NAMES)
 # neutral: its valence depends on context and should not be hard-coded positive.
 EMOTION_VALENCE = (-0.8, 1.0, 0.9, -0.7, -0.8, 0.0)
 
+# Map EmpatheticDialogues annotations to the six model classes.
+DIALOGUE_EMOTION_GROUPS = {
+    "sadness": ("sad", "lonely", "devastated", "guilty", "ashamed", "disappointed",
+                "nostalgic", "sentimental"),
+    "joy": ("joyful", "excited", "grateful", "content", "hopeful", "prepared",
+            "anticipating", "confident", "proud"),
+    "love": ("caring", "faithful", "trusting"),
+    "anger": ("angry", "furious", "annoyed", "disgusted", "jealous", "commanding"),
+    "fear": ("anxious", "nervous", "terrified", "apprehensive", "afraid",
+             "embarrassed", "worried"),
+    "surprise": ("surprised", "impressed"),
+}
+DIALOGUE_EMOTION_IDS = {
+    label: EMOTION_TO_ID[emotion]
+    for emotion, labels in DIALOGUE_EMOTION_GROUPS.items()
+    for label in (emotion, *labels)
+}
+
 # Expected [serotonin, dopamine, norepinephrine] levels for each profile.
 EXPECTED_NT_LEVELS = (
     (0.3, 0.4, 0.6),  # depressed
@@ -36,16 +54,6 @@ EXPECTED_NT_LEVELS = (
     (0.8, 0.7, 0.5),  # healthy
     (0.5, 0.6, 0.7),  # impulsive
     (0.7, 0.5, 0.6),  # resilient
-)
-
-# Weak priors used only for synthetic state generation. They are not training
-# targets: every profile can experience every emotion.
-PROFILE_EMOTION_PRIORS = (
-    (0.65, 0.08, 0.07, 0.08, 0.08, 0.04),  # depressed
-    (0.08, 0.05, 0.04, 0.12, 0.65, 0.06),  # anxious
-    (0.06, 0.36, 0.30, 0.05, 0.06, 0.17),  # healthy
-    (0.06, 0.08, 0.04, 0.62, 0.15, 0.05),  # impulsive
-    (0.08, 0.28, 0.20, 0.08, 0.10, 0.26),  # resilient
 )
 
 # Resting intensities. Values are independent rather than a probability
@@ -78,11 +86,29 @@ PROFILE_EMOTION_GAINS = (
     (0.72, 1.10, 1.08, 0.72, 0.72, 0.90),  # resilient
 )
 
+# Synthetic training targets for the change in [serotonin, dopamine,
+# norepinephrine] per unit of transient emotion above baseline.
+# These coefficients describe the simulation, not measured physiology.
+EMOTION_NEUROMOD_SHIFTS = (
+    (-0.12, -0.18, 0.02),  # sadness
+    (0.08, 0.18, 0.02),    # joy
+    (0.10, 0.10, 0.00),    # love
+    (-0.02, 0.03, 0.22),   # anger
+    (-0.03, -0.06, 0.26),  # fear
+    (0.00, 0.04, 0.16),    # surprise
+)
+
 
 def validate_configuration():
     """Raise ValueError when a canonical table has an invalid shape/value."""
+    if len(EMOTION_VALENCE) != NUM_EMOTIONS:
+        raise ValueError("Each emotion must have a valence")
+    if len(EXPECTED_NT_LEVELS) != NUM_PROFILES or any(len(row) != 3 for row in EXPECTED_NT_LEVELS):
+        raise ValueError("Each profile must have three baseline gate targets")
+    if len(EMOTION_NEUROMOD_SHIFTS) != NUM_EMOTIONS or any(len(row) != 3 for row in EMOTION_NEUROMOD_SHIFTS):
+        raise ValueError("Each emotion must have three gate shifts")
+
     tables = {
-        "PROFILE_EMOTION_PRIORS": PROFILE_EMOTION_PRIORS,
         "PROFILE_EMOTION_BASELINES": PROFILE_EMOTION_BASELINES,
         "PROFILE_EMOTION_RETENTION": PROFILE_EMOTION_RETENTION,
         "PROFILE_EMOTION_GAINS": PROFILE_EMOTION_GAINS,
@@ -93,9 +119,6 @@ def validate_configuration():
         if any(len(row) != NUM_EMOTIONS for row in table):
             raise ValueError(f"{name} rows must contain {NUM_EMOTIONS} emotions")
 
-    for row in PROFILE_EMOTION_PRIORS:
-        if abs(sum(row) - 1.0) > 1e-6:
-            raise ValueError("Each PROFILE_EMOTION_PRIORS row must sum to 1")
     if any(not 0.0 <= value < 1.0 for row in PROFILE_EMOTION_RETENTION for value in row):
         raise ValueError("Retention values must be in [0, 1)")
 

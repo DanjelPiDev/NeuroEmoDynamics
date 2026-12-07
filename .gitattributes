@@ -1,3 +1,5 @@
 *.html linguist-detectable=false
 src/checkpoints/llama_lora/**/*.pt filter=lfs diff=lfs merge=lfs -text
 src/checkpoints/llama_lora/**/*.safetensors filter=lfs diff=lfs merge=lfs -text
+src/checkpoints/llama_lora_v2/**/*.pt filter=lfs diff=lfs merge=lfs -text
+src/checkpoints/llama_lora_v2/**/*.safetensors filter=lfs diff=lfs merge=lfs -text

@@ -1,124 +1,69 @@
+import argparse
+import json
+from collections import Counter
+from pathlib import Path
+
 import torch
 import torch.nn.functional as F
-from collections import Counter
 from datasets import load_dataset
+from safetensors.torch import save_file
+from sklearn.metrics import roc_auc_score
 from torch import optim
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
+
+from config.emotions import (
+    EMOTION_NAMES, EMOTION_NEUROMOD_SHIFTS, EXPECTED_NT_LEVELS, NUM_EMOTIONS,
+    NUM_PROFILES, PROFILE_EMOTION_BASELINES, PROFILE_EMOTION_GAINS,
+    PROFILE_EMOTION_RETENTION, PROFILE_NAMES,
+)
 from data.emotion_dataset import EmotionDataset
 from data.synthetic_data import generate_synthetic_data
+from models.emotion_dynamics import sample_emotion_history
 from models.neuro_emotional_dynamics import NeuroEmoDynamics
 from utils.helper_functions import build_vocab
-from sklearn.metrics import roc_auc_score
-from safetensors.torch import save_file
 
 
-# Expected neurotransmitter levels per profile
-EXPECTED_NT_LEVELS = torch.tensor([
-    [0.3, 0.4, 0.6],  # depressed
-    [0.6, 0.5, 0.8],  # anxious
-    [0.8, 0.7, 0.5],  # healthy
-    [0.5, 0.6, 0.7],  # impulsive
-    [0.7, 0.5, 0.6]   # resilient
-])
-
-# Emotion bias per profile
-EMOTION_BIAS = torch.tensor([
-    [0.8, 0.04, 0.04, 0.04, 0.04, 0.04],  # depressed
-    [0.1, 0.3, 0.1, 0.4, 0.0, 0.1],       # anxious
-    [0.1, 0.3, 0.3, 0.1, 0.1, 0.1],       # healthy
-    [0.0, 0.2, 0.1, 0.1, 0.6, 0.0],       # impulsive
-    [0.1, 0.2, 0.1, 0.1, 0.1, 0.4]        # resilient
-])
+DEFAULT_OUTPUT = Path(__file__).resolve().parents[2] / "checkpoints" / "neuro_emo_dynamics_v11.safetensors"
 
 
-def hybrid_loss(logits, targets, neurotransmitters, self_ref_scores,
-                class_weights=None, ls=0.05, alpha=0.8, beta=0.1, gamma=0.1,
-                foc_gamma=2.0, foc_lambda=0.1,
-                profile_ids=None, profile_weights=None):
-    """Hybrid loss supporting both discrete profile_ids and continuous profile_weights.
-
-    Args:
-        profile_ids: (B,) discrete profile indices - used when profile_weights is None
-        profile_weights: (B, 5) soft profile mixture weights - used for interpolated profiles
-    """
-    device = logits.device
-
-    # Cross-entropy with class weights & label smoothing
+def hybrid_loss(logits, targets, neurotransmitters, expected_levels,
+                class_weights=None, ls=0.05, alpha=0.8, beta=0.1,
+                foc_gamma=2.0, foc_lambda=0.1):
+    """Supervise text classification and neuromodulation with separate targets."""
     ce = F.cross_entropy(logits, targets, weight=class_weights, label_smoothing=ls)
 
-    # Neuromodulatory consistency
     serotonin, dopamine, norepinephrine = neurotransmitters
-
-    if profile_weights is not None:
-        # Continuous: profile_weights @ expected_levels
-        profile_factor = profile_weights.to(device)
-    else:
-        # Discrete: one-hot encoding
-        profile_factor = F.one_hot(profile_ids, num_classes=5).float()
-
-    expected_levels = EXPECTED_NT_LEVELS.to(device)
-    neuromod_loss = F.mse_loss(
-        torch.stack([serotonin.mean(1), dopamine.mean(1), norepinephrine.mean(1) - 1.0], dim=1),  # NE is a 1 + sigmoid gain
-        profile_factor @ expected_levels
+    levels = torch.stack(
+        [serotonin.float().mean(1), dopamine.float().mean(1), norepinephrine.float().mean(1) - 1.0],
+        dim=1,
     )
+    neuromod_loss = F.mse_loss(levels, expected_levels)
 
-    # Coherence
-    eps = 1e-8
-    prob = F.softmax(logits, dim=1) + eps
-    emotion_bias = EMOTION_BIAS.to(device)
-
-    if profile_weights is not None:
-        # Continuous: weighted combination of emotion biases
-        target_bias = profile_weights.to(device) @ emotion_bias
-    else:
-        target_bias = emotion_bias[profile_ids]
-
-    kl = F.kl_div(prob.log(), target_bias, reduction='batchmean')
-    coherence_loss = (kl * (1 - self_ref_scores.squeeze())).mean()
-
-    pt = prob.gather(1, targets.view(-1, 1)).squeeze(1)
+    pt = F.softmax(logits.float(), dim=1).gather(1, targets[:, None]).squeeze(1)
     focal = ((1.0 - pt) ** foc_gamma).mean()
 
-    return alpha * ce + beta * neuromod_loss + gamma * coherence_loss + foc_lambda * focal
+    return alpha * ce + beta * neuromod_loss + foc_lambda * focal
 
 
-def generate_profile_signals(profile: str, batch_size: int, device: str):
-    profile_map = {
-        'depressed': 0,
-        'anxious': 1,
-        'healthy': 2,
-        'impulsive': 3,
-        'resilient': 4
-    }
-    return torch.full((batch_size,), profile_map[profile], device=device)
+def sample_profile_ids(batch_size, device, generator=None):
+    """Draw regulation profiles independently of the current text labels."""
+    return torch.randint(NUM_PROFILES, (batch_size,), device=device, generator=generator)
 
 
-def get_profile_by_bias(batch_labels, bias_prob: float, device):
-    emotion_to_preferred_profile = {
-        0: 'depressed',  # sadness
-        1: 'healthy',    # joy
-        2: 'healthy',    # love
-        3: 'impulsive',  # anger
-        4: 'anxious',    # fear
-        5: 'healthy'     # surprise (or resilient)
-    }
+def sample_training_context(profile_ids, profile_weights=None, generator=None):
+    """Build emotion feedback and its synthetic neuromodulator training targets."""
+    def mix(table):
+        table = torch.tensor(table, dtype=torch.float32, device=profile_ids.device)
+        return table[profile_ids] if profile_weights is None else profile_weights @ table
 
-    profile_to_idx = {
-        'depressed': 0,
-        'anxious': 1,
-        'healthy': 2,
-        'impulsive': 3,
-        'resilient': 4
-    }
-
-    profile_ids = []
-    for l in batch_labels:
-        if torch.rand(1).item() < bias_prob:
-            preferred = emotion_to_preferred_profile[l.item()]
-            profile_ids.append(profile_to_idx[preferred])
-        else:
-            profile_ids.append(torch.randint(0, 5, (1,)).item())
-    return torch.tensor(profile_ids, device=device)
+    baseline = mix(PROFILE_EMOTION_BASELINES)
+    state = sample_emotion_history(
+        baseline, mix(PROFILE_EMOTION_RETENTION), mix(PROFILE_EMOTION_GAINS), generator,
+    )
+    emotion_delta = state - baseline
+    shifts = emotion_delta.new_tensor(EMOTION_NEUROMOD_SHIFTS)
+    levels = (mix(EXPECTED_NT_LEVELS) + emotion_delta @ shifts).clamp(0, 1)
+    return emotion_delta, levels
 
 
 def interpolate_profiles(model, profile_ids, interp_prob=0.3, device="cpu"):
@@ -138,27 +83,42 @@ def interpolate_profiles(model, profile_ids, interp_prob=0.3, device="cpu"):
         # Use discrete embeddings (normal training)
         return None, None, False
 
-    with torch.no_grad():
-        embeddings = model.profile_embedding.weight  # (5, 256)
-
     # Create soft mixture weights centered on the assigned profile
     # Start with one-hot, then add noise and normalize
-    weights = F.one_hot(profile_ids, num_classes=5).float()  # (B, 5)
+    weights = F.one_hot(profile_ids, num_classes=NUM_PROFILES).float()
 
     # Add Dirichlet-like noise: keeps primary profile dominant but adds blending
-    noise = torch.rand(B, 5, device=device) * 0.4  # up to 0.4 weight on other profiles
+    noise = torch.rand(B, NUM_PROFILES, device=device) * 0.4
     weights = weights * 0.7 + noise * 0.3  # 70% primary, 30% noise blend
     weights = weights / weights.sum(dim=1, keepdim=True)  # normalize to sum=1
 
     # Compute interpolated profile vectors
-    profile_vec = weights @ embeddings  # (B, 5) @ (5, 256) = (B, 256)
+    profile_vec = weights @ model.profile_embedding.weight
 
     return profile_vec.to(device), weights.to(device), True
 
 
+def take_smoke_subset(dataset, size):
+    """Keep every class represented in a small offline smoke run."""
+    by_class = [[] for _ in range(NUM_EMOTIONS)]
+    for idx, label in enumerate(dataset.labels):
+        by_class[label].append(idx)
+    indices = []
+    for offset in range(max(map(len, by_class))):
+        for bucket in by_class:
+            if offset < len(bucket):
+                indices.append(bucket[offset])
+            if len(indices) == size:
+                return Subset(dataset, indices)
+    return Subset(dataset, indices)
+
+
 def train_model(num_epochs=10, batch_size=16, timesteps=50, lr=1e-3,
-                lambda_aux=0.5, bias_prob=0.8, interp_prob=0.3):
+                lambda_aux=0.5, interp_prob=0.3, output=DEFAULT_OUTPUT,
+                train_samples=None, val_samples=None):
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
 
     if device == "cuda":
         torch.backends.cudnn.benchmark = True
@@ -168,33 +128,31 @@ def train_model(num_epochs=10, batch_size=16, timesteps=50, lr=1e-3,
     texts = dataset["train"]["text"]
     labels = dataset["train"]["label"]
 
+    if tuple(dataset["train"].features["label"].names) != EMOTION_NAMES:
+        raise ValueError("Dataset label order does not match config.emotions.EMOTION_NAMES")
+
     # Class weights
     counts = Counter(labels)
     total = sum(counts.values())
-    inv_freq = [total / counts[i] for i in range(6)]
+    inv_freq = [total / counts[i] for i in range(NUM_EMOTIONS)]
     class_weights = torch.tensor(inv_freq, device=device, dtype=torch.float)
-
-    # Map emotions to psychological profiles
-    idx_to_profile = {
-        0: 'depressed',
-        1: 'anxious',
-        2: 'healthy',
-        3: 'impulsive',
-        4: 'resilient'
-    }
 
     # Prepare datasets and vocabulary
     vocab = build_vocab(texts, min_freq=2, max_size=30000)
     train_dataset = EmotionDataset(split="train", vocab=vocab, max_len=32)
     val_dataset = EmotionDataset(split="validation", vocab=vocab, max_len=32)
+    if train_samples is not None:
+        train_dataset = take_smoke_subset(train_dataset, train_samples)
+    if val_samples is not None:
+        val_dataset = take_smoke_subset(val_dataset, val_samples)
     train_dataloader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
     val_dataloader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
 
     # Initialize model
     model = NeuroEmoDynamics(
         vocab,
-        num_classes=6,
-        num_profiles=5,
+        num_classes=NUM_EMOTIONS,
+        num_profiles=NUM_PROFILES,
         batch_size=batch_size
     ).to(device)
 
@@ -203,7 +161,7 @@ def train_model(num_epochs=10, batch_size=16, timesteps=50, lr=1e-3,
 
     use_amp = (device == "cuda")
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
-    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     clip_max_norm = 1.0
 
     for epoch in range(num_epochs):
@@ -215,7 +173,7 @@ def train_model(num_epochs=10, batch_size=16, timesteps=50, lr=1e-3,
             text_in = batch["text"].to(device)
             batch_labels = batch["label"].to(device)
 
-            profile_ids = get_profile_by_bias(batch_labels, bias_prob, device)
+            profile_ids = sample_profile_ids(text_in.size(0), device)
 
             # Profile interpolation: with interp_prob chance, use blended profiles
             profile_vec, profile_weights, used_interp = interpolate_profiles(
@@ -223,11 +181,12 @@ def train_model(num_epochs=10, batch_size=16, timesteps=50, lr=1e-3,
             )
             if used_interp:
                 _interp_batches += 1
+            emotion_delta, expected_levels = sample_training_context(profile_ids, profile_weights)
 
             sensory_inputs = []
             reward_signals = []
-            for pid in profile_ids:
-                profile = idx_to_profile[int(pid)]
+            for pid in profile_ids.tolist():
+                profile = PROFILE_NAMES[pid]
                 si, rs = generate_synthetic_data(
                     profile=profile,
                     timesteps=timesteps,
@@ -245,19 +204,17 @@ def train_model(num_epochs=10, batch_size=16, timesteps=50, lr=1e-3,
 
             # ===== Forward + Loss autocast =====
             with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
-                spks, volts, logits, aux_logits, serotonin, dopamine, norepinephrine, self_ref_score = model(
+                _, _, logits, aux_logits, serotonin, dopamine, norepinephrine, _ = model(
                     sensory_input, reward_signal, text_in, profile_ids,
-                    profile_vec=profile_vec
+                    profile_vec=profile_vec, emotion_delta=emotion_delta, carry_feedback=False,
                 )
 
                 primary_loss = hybrid_loss(
                     logits=logits,
                     targets=batch_labels,
                     neurotransmitters=(serotonin, dopamine, norepinephrine),
-                    self_ref_scores=self_ref_score,
+                    expected_levels=expected_levels,
                     class_weights=class_weights, ls=0.05,
-                    profile_ids=profile_ids,
-                    profile_weights=profile_weights,
                 )
                 aux_loss = F.cross_entropy(aux_logits, batch_labels, label_smoothing=0.05)
                 total_loss = primary_loss + lambda_aux * aux_loss
@@ -282,18 +239,21 @@ def train_model(num_epochs=10, batch_size=16, timesteps=50, lr=1e-3,
         model.eval()
         val_losses = []
         all_preds = []
+        all_text_preds = []
         all_targets = []
+        val_rng = torch.Generator(device=device).manual_seed(13)
         with torch.no_grad():
             for batch in val_dataloader:
                 text_in = batch["text"].to(device)
                 batch_labels = batch["label"].to(device)
 
-                profile_ids = get_profile_by_bias(batch_labels, bias_prob, device)
+                profile_ids = sample_profile_ids(text_in.size(0), device, generator=val_rng)
+                emotion_delta, expected_levels = sample_training_context(profile_ids, generator=val_rng)
 
                 sensory_inputs = []
                 reward_signals = []
-                for pid in profile_ids:
-                    profile = idx_to_profile[int(pid)]
+                for pid in profile_ids.tolist():
+                    profile = PROFILE_NAMES[pid]
                     si, rs = generate_synthetic_data(
                         profile=profile,
                         timesteps=timesteps,
@@ -308,17 +268,17 @@ def train_model(num_epochs=10, batch_size=16, timesteps=50, lr=1e-3,
                 reward_signal = torch.cat(reward_signals, dim=0)
 
                 with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
-                    spks, volts, logits, aux_logits, serotonin, dopamine, norepinephrine, self_ref_score = model(
-                        sensory_input, reward_signal, text_in, profile_ids
+                    _, _, logits, aux_logits, serotonin, dopamine, norepinephrine, _ = model(
+                        sensory_input, reward_signal, text_in, profile_ids,
+                        emotion_delta=emotion_delta, carry_feedback=False,
                     )
 
                     primary_loss = hybrid_loss(
                         logits=logits,
                         targets=batch_labels,
                         neurotransmitters=(serotonin, dopamine, norepinephrine),
-                        self_ref_scores=self_ref_score,
+                        expected_levels=expected_levels,
                         class_weights=class_weights, ls=0.05,
-                        profile_ids=profile_ids,
                     )
                     aux_loss = F.cross_entropy(aux_logits, batch_labels, label_smoothing=0.05)
                     loss = primary_loss + lambda_aux * aux_loss
@@ -327,38 +287,53 @@ def train_model(num_epochs=10, batch_size=16, timesteps=50, lr=1e-3,
 
                 probs = F.softmax(logits.float(), dim=1)  # bf16 under autocast; numpy needs fp32
                 all_preds.append(probs.cpu())
+                all_text_preds.append(F.softmax(aux_logits.float(), dim=1).cpu())
                 all_targets.append(batch_labels.cpu())
 
         avg_val_loss = sum(val_losses) / len(val_losses)
         all_preds = torch.cat(all_preds, dim=0).numpy()
+        all_text_preds = torch.cat(all_text_preds, dim=0).numpy()
         all_targets = torch.cat(all_targets, dim=0).numpy()
         try:
             val_auc = roc_auc_score(all_targets, all_preds, multi_class="ovr")
-        except Exception as e:
+            text_auc = roc_auc_score(all_targets, all_text_preds, multi_class="ovr")
+        except ValueError as e:
             val_auc = float('nan')
+            text_auc = float('nan')
             print(f"Error computing AUC: {e}")
 
         print(f"Epoch {epoch + 1}: Train Loss {avg_train_loss:.4f} | Val Loss {avg_val_loss:.4f} "
-              f"| Val AUC {val_auc:.4f} | Interp {interp_pct:.0f}%")
+              f"| Val AUC {val_auc:.4f} | Text-only AUC {text_auc:.4f} | Interp {interp_pct:.0f}%")
 
         if (epoch + 1) % 10 == 0:
             print(f"Saving model at epoch [{epoch + 1}]...")
-            save_file(model.state_dict(), f"../../checkpoints/neuro_emo_dynamics_v10_{epoch + 1}.safetensors")
-            with open(f"../../checkpoints/neuro_emo_dynamics_v10_{epoch + 1}.json", "w") as f:
-                import json
+            epoch_path = output.with_name(f"{output.stem}_{epoch + 1}{output.suffix}")
+            save_file(model.state_dict(), epoch_path)
+            with epoch_path.with_suffix(".json").open("w", encoding="utf-8") as f:
                 json.dump({
                     "epoch": epoch + 1,
                     "train_loss": avg_train_loss,
                     "val_loss": avg_val_loss,
-                    "val_auc": val_auc
+                    "val_auc": val_auc,
+                    "text_only_auc": text_auc,
                 }, f)
             print("Model saved!")
 
-    save_file(model.state_dict(), "../../checkpoints/neuro_emo_dynamics_v10q1.safetensors")
+    save_file(model.state_dict(), output)
 
 
 if __name__ == "__main__":
-    # 4 Epochs, 16 timesteps, lambda_aux=0.5 (Increase epoch if needed, but overfitting may occur)
-    # If you want to train for more epochs, consider using a lower learning rate or add dropout.
-    # interp_prob=0.3 means 30% of batches use interpolated profile vectors
-    train_model(num_epochs=4, lambda_aux=0.5, timesteps=16, interp_prob=0.3)
+    parser = argparse.ArgumentParser(description="Train NeuroEmoDynamics with independent regulation profiles")
+    parser.add_argument("--epochs", type=int, default=4)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--timesteps", type=int, default=16)
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--train-samples", type=int, help="Limit the training split for a smoke run")
+    parser.add_argument("--val-samples", type=int, help="Limit the validation split for a smoke run")
+    args = parser.parse_args()
+    if any(value <= 0 for value in vars(args).values() if isinstance(value, int)):
+        parser.error("Numeric options must be positive")
+    train_model(
+        num_epochs=args.epochs, batch_size=args.batch_size, timesteps=args.timesteps,
+        output=args.output, train_samples=args.train_samples, val_samples=args.val_samples,
+    )

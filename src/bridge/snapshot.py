@@ -37,22 +37,12 @@ def neuro_levels(serotonin, dopamine, norepinephrine):
     return (_clamp01(sero), _clamp01(dopa), _clamp01(nore - 1.0))
 
 
-def neuro_from_model(model, profile_state):
-    """Neuromodulator levels for the current profile state, without a forward pass.
-
-    Mirrors the gate formulas in NeuroEmoDynamics.forward, so the levels stay
-    current after profile switches, resets and state loads.
-    """
+def neuro_from_model(model, profile_state, emotion_delta=None):
+    """Evaluate the session's neuromodulator gates without advancing the QSNN."""
     import torch
 
-    gates = model.neuromod_gates
     with torch.no_grad():
-        vec = profile_state.unsqueeze(0)
-        return neuro_levels(
-            torch.sigmoid(gates["serotonin"](vec)),
-            torch.sigmoid(gates["dopamine"](vec)),
-            1.0 + torch.sigmoid(gates["norepinephrine"](vec)),
-        )
+        return neuro_levels(*model.neuromodulate(profile_state.unsqueeze(0), emotion_delta))
 
 
 @dataclass(frozen=True)
